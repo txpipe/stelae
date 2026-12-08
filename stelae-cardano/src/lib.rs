@@ -30,7 +30,7 @@ pub use dolos_snapshot::{
 /// the profile that exports the diff chain and names its blocks snapshot
 /// (txpipe/dolos PR #1610 through PR #1625), under the `v2-beta.1` store
 /// contract (PR #1646).
-pub const DOLOS_REVISION: &str = "25548d6818953301ce42c79ab2a906277b008dbe";
+pub const DOLOS_REVISION: &str = "2425d4eb3188b3d9c63c64fe32516aa55caf47db";
 
 #[cfg(test)]
 mod dependency_identity {
