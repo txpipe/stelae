@@ -44,7 +44,8 @@ The **ledger state at the cut** is the state after the transition into epoch N
 and after the first block of epoch N. A Dolos snapshot at the same sequence is
 taken at this cut, but its rows are not the ledger's entities one for one: it
 may still list a pool, a DRep or a governance action that the ledger has
-already removed. Those are not in the active set.
+already removed, and may keep a DRep's anchor that the ledger has cleared.
+Neither is in the active set.
 
 ## The active set
 

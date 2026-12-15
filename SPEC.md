@@ -390,10 +390,11 @@ sequence whose blobs or tip were not up. Each step writes the same bytes when
 it is repeated, so a publish that stopped part way is finished by sealing or
 publishing the same sequence again. With [observed data](#observed-data) that
 holds only while the publisher works from the same records: more records make
-another inscription, and the sequence's tags are written once. Once
-`<tag>.tip` is written, such a publish is finished from the inscription that
-manifest names and the blobs already up, and records obtained since go in the
-next sequence whose expected set has them.
+another inscription, and the sequence's tags are written once. Once the first
+of them is written (`<tag>.tip`, or `<tag>` when `tip` is empty), such a
+publish is finished from the inscription that manifest names and the blobs
+already up, and records obtained since go in the next sequence whose expected
+set has them.
 
 A reader resolves `<tag>`, or `latest`, to the diff manifest and reads the
 inscription it names: the head. When the head's `tip` is not empty, the
