@@ -1,0 +1,26 @@
+[package]
+name = "stelae-anchors"
+description = "The cardano.anchors profile: the off-chain metadata Cardano pins by hash, one snapshot per epoch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "PROFILE.md"
+
+# An ecosystem profile: it depends on the protocol and the driver and on no
+# node implementation. `cargo tree -p stelae-anchors -e normal` must match
+# nothing `^(dolos|pallas)(-|$)`.
+[dependencies]
+stelae = { path = "../stelae", version = "=0.9.1" }
+stelae-driver = { path = "../stelae-driver", version = "=0.9.1" }
+
+blake2 = "0.11.0"
+hex = "0.4.3"
+minicbor = { version = "0.26", features = ["std"] }
+serde_json = "1.0.122"
+thiserror = "2.0.12"
+
+[dev-dependencies]
+tempfile = "3.20.0"
+# Decompresses a blob by hand, to read its header with no descriptor.
+zstd = "0.14.3"

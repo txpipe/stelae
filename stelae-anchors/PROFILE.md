@@ -8,8 +8,10 @@ epoch, so a file outlives its URL and anyone can check it against the chain.
 This document is the profile's normative half; the protocol's is
 [`SPEC.md`](../SPEC.md). Decision 0095 adopted the profile. It is an
 [ecosystem profile](../SPEC.md#vendor-and-ecosystem-profiles): any
-implementation can produce and read it, and no company owns it. No crate
-implements it yet.
+implementation can produce and read it, and no company owns it. The crate
+[`stelae-anchors`](src/lib.rs) implements its records, shards and layers
+against `stelae` and `stelae-driver` alone. It doesn't seal or validate a whole
+snapshot yet.
 
 ## Identity
 
