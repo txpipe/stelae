@@ -704,9 +704,10 @@ where convenient), enforced k-of-n against a client-configured trusted-key
 set. A signature attests that its signer reproduced the inscription, except
 under a profile of [observed data](#observed-data), where it attests validity
 and one trusted signer suffices. **Status: specified, not yet implemented** —
-no signing or verification code exists in this repository yet. Nor does a
-crate for `cardano.anchors`, the one profile that declares kept tips and
-observed data. Nothing else in this document is aspirational.
+no signing or verification code exists in this repository yet. Nor does code
+that seals or validates a snapshot of `cardano.anchors`, the one profile that
+declares kept tips and observed data; its crate writes and reads layers only.
+Nothing else in this document is aspirational.
 
 ## Compatibility
 
