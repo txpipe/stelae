@@ -27,7 +27,11 @@ implementation of either form refuses the other's documents. Changes after it
 follow the [compatibility](#compatibility) rules: the inscription schema and
 the envelope media types stay fail-closed, so any change to them takes a
 protocol version bump; only payload record content may grow within a version,
-and only as that section describes.
+and only as that section describes. Decision 0095 adds
+[ecosystem profiles](#vendor-and-ecosystem-profiles),
+[kept tips](#kept-tips) and [observed data](#observed-data). They are rules
+about what a profile may declare, and they change no document, media type or
+version.
 
 ## Overview
 
@@ -51,6 +55,10 @@ Four properties drive every rule below:
 4. **Multi-party attestation.** Identity is the inscription's sha256;
    independent parties reproduce and sign that one digest.
 
+A profile of [observed data](#observed-data) keeps the first two and weakens
+the others: its publishers may hold different data, so each signs its own
+inscription.
+
 ## Why an OCI registry
 
 Registries are content-addressed: pushing skips blobs the registry already
@@ -65,7 +73,8 @@ a snapshot repository.
 ## Profiles, naming and media types
 
 Envelope types are protocol-owned and shared by every profile; payload types
-are vendor-owned:
+are vendor-owned, where the vendor is a publisher or an
+[ecosystem](#vendor-and-ecosystem-profiles):
 
 | Role | Media type | Owner |
 |---|---|---|
@@ -76,12 +85,14 @@ are vendor-owned:
 
 Normative rules for coexistence:
 
-1. Payload media types must carry a vendor slot the publisher controls.
-   `vnd.stelae.*` is reserved for envelope types and is never a payload type —
-   Stelae defines no payload format.
-2. Profile names are reverse-DNS and vendor-owned (the first profile is
-   `io.txpipe.dolos.cardano`, version 1). The short token in media types
-   follows IANA `vnd.` custom.
+1. Payload media types must carry a vendor slot: a token the publisher
+   controls in a vendor profile, the ecosystem's name in an ecosystem
+   profile. `vnd.stelae.*` is reserved for envelope types and is never a
+   payload type — the protocol defines no payload format.
+2. A vendor profile's name is reverse-DNS and vendor-owned (the first profile
+   is `io.txpipe.dolos.cardano`, version 1). An ecosystem profile's name is
+   `<ecosystem>.<dataset>`. The short token in media types follows IANA `vnd.`
+   custom.
 3. The protocol never parses layer bodies or a profile's opaque objects. An
    unknown profile name, or a profile major version the client does not
    implement, is a clean refusal — never a partial or misinterpreted restore.
@@ -104,6 +115,30 @@ Normative rules for coexistence:
 5. Signatures are generic and cover the inscription digest, which itself
    binds the profile — so signing and verification tooling is shared across
    vendors.
+
+### Vendor and ecosystem profiles
+
+A profile belongs to one of two classes (decision 0095):
+
+| | Vendor profile | Ecosystem profile |
+|---|---|---|
+| Data | whatever its vendor defines | what any implementation can produce and read from public chain data and standards |
+| Name | reverse-DNS, `io.txpipe.dolos.cardano` | `<ecosystem>.<dataset>`, `cardano.anchors` |
+| Media-type vendor | a token the vendor controls | the ecosystem: `application/vnd.cardano.stelae.{kind}.v{n}+{codec}` |
+| Defined in | the vendor's own documents | this repository |
+| Owner | the vendor | no company |
+
+Any publisher may publish an ecosystem profile, and none controls its name,
+its media types or its records. A change to one is a change to its document in
+this repository, under the same [compatibility](#compatibility) rules as any
+profile.
+
+The first ecosystem profile is `cardano.anchors`, specified in
+[`stelae-anchors/PROFILE.md`](stelae-anchors/PROFILE.md).
+`io.txpipe.cardano.blocks` is unchanged by this rule: it stays a vendor
+profile, with its name and its `txpipe` media types.
+
+### Retired kinds
 
 Rule 3 answers for a kind the reader does not *know*. It says nothing about a
 kind the publisher no longer *carries*, and `required: true` cannot be
@@ -201,7 +236,8 @@ The layer set of the snapshot at sequence N is the `diff` of every
 inscription of its lineage up to N, plus the `tip` of N. A diff only adds,
 and a tip is not part of it. Every later snapshot is made of a lineage's
 `diff` layers, so they are kept for as long as the lineage is; no later
-snapshot uses a `tip`, so which tips are kept is the registry's policy.
+snapshot uses a `tip`, so which tips are kept is the registry's policy,
+unless the profile declares [kept tips](#kept-tips).
 
 The profile assigns each layer to one array. A layer goes to `diff` once its
 content is final; until then, each snapshot carries the layer's current form
@@ -214,6 +250,20 @@ reject an inscription that lists one twice.
 
 **Append-only:** no inscription replaces or amends a layer of an earlier one.
 A correction to published data starts a new lineage at a new repository path.
+
+### Kept tips
+
+A profile may declare that its tips are kept: the `tip` of every snapshot is
+then kept for as long as the lineage is, as its `diff` is (decision 0095). It
+suits a profile whose past snapshots are read for what each held at its own
+cut, which no later snapshot repeats.
+
+The declaration is made in the profile's specification, and the inscription
+carries no field for it. A registry that hosts a repository of such a profile
+keeps every tip manifest in it, and every blob those manifests name.
+
+`cardano.anchors` declares kept tips. The Dolos profile does not: which of its
+tips are kept stays the registry's policy.
 
 ### The link
 
@@ -239,7 +289,8 @@ leave a gap or repeat a sequence is refused, naming both sequences. The
 protocol does not hold a verifier to that rule, because how a lineage is
 numbered is its publisher's schedule. Independent publishers converge on
 byte-identical inscriptions only if they link to the same predecessor: the
-link is part of the identity.
+link is part of the identity. Publishers of [observed data](#observed-data)
+are not expected to converge on inscriptions at all.
 
 A side-effect of anchoring identity on uncompressed content digests is that
 layer *content* can be mirrored over any content-addressed transport — or
@@ -302,7 +353,7 @@ it under that inscription's `compression`, never under the head's.
   inscription's `diff`, and the **tip manifest** lists its `tip`. A sequence
   whose `tip` is empty has no tip manifest. The diff manifest is never
   deleted. The tip manifest, and the blobs only it names, may be, as the
-  registry's policy.
+  registry's policy, unless the profile declares [kept tips](#kept-tips).
 
 ### Tags
 
@@ -333,7 +384,9 @@ A publish writes, in this order:
 So an existing `<tag>` implies its tip was written, and `latest` never names a
 sequence whose blobs or tip were not up. Each step writes the same bytes when
 it is repeated, so a publish that stopped part way is finished by sealing or
-publishing the same sequence again.
+publishing the same sequence again. With [observed data](#observed-data) that
+holds only while the publisher works from the same records: more records make
+another inscription, and the sequence's tags are written once.
 
 A reader resolves `<tag>`, or `latest`, to the diff manifest and reads the
 inscription it names: the head. When the head's `tip` is not empty, the
@@ -585,14 +638,64 @@ can read a window out of one), and store writes are the host's.
   already completed per the progress file — so resumed and deduplicated
   restores report correct totals.
 
+## Observed data
+
+Most profiles hold data that any party can rebuild in full, and the rules
+above on reproducing an inscription are written for them. Some data is fixed
+by the chain and yet not stored on it: a transaction registers a hash, and the
+content lives elsewhere, where it can change or disappear. Which contents a
+publisher obtained depends on when and from where it fetched them.
+
+A profile may declare its layers **observed** (decision 0095), in its
+specification, when all of these hold:
+
+- the set of expected keys is derived from the chain, so anyone who holds the
+  chain computes the same set;
+- the content of each key is fixed by a hash registered on chain, so anyone
+  can check a content against its key;
+- which of those contents a publisher holds is an observation.
+
+A record of such a profile is **valid** when its key is in the expected set
+and its content matches the registered hash. The profile states how a snapshot
+commits to its expected set and reports its **coverage**, the part of that set
+it holds.
+
+These rules replace, for an observed profile, the ones that rest on
+reproducing an inscription:
+
+1. **Inscriptions may differ.** An inscription is not expected to be
+   byte-identical across publishers. The encoding stays deterministic: two
+   publishers that hold the same records for a layer write the same `diffId`.
+2. **A signature means valid, not complete.** It attests that every record is
+   valid and that the expected set the snapshot commits to is the chain's. It
+   never attests that the snapshot is complete: coverage says what is missing.
+3. **One honest signer suffices.** An invalid record cannot pass its hash
+   check against the chain: any reader sees a content that does not match its
+   key, and anyone who holds the chain sees a key that is not expected. More
+   signers do not make a record more certain, so a client needs one signature
+   from a signer it trusts, and not k signers of one digest.
+4. **Publishers converge by union.** The union of two publishers' valid
+   records for a sequence is itself valid, and covers at least what either
+   did. Publishers compare and converge on layer sets and coverage, and never
+   on inscription digests: `previous` is part of an inscription's identity, so
+   two lineages that once differed keep different digests even where their
+   layers are equal.
+
+Everything else in this document applies unchanged. In particular, a lineage
+stays append-only: a content obtained after a snapshot was published goes in a
+later snapshot that expects it, and never amends the earlier one.
+
 ## Signatures
 
 Signatures are Ed25519 over the inscription digest, pushed as OCI referrer
 artifacts (`application/vnd.stelae.signature.v1`, cosign-compatible envelope
 where convenient), enforced k-of-n against a client-configured trusted-key
-set. **Status: specified, not yet implemented** — no signing or verification
-code exists in this repository yet; nothing else in this document is
-aspirational.
+set. A signature attests that its signer reproduced the inscription, except
+under a profile of [observed data](#observed-data), where it attests validity
+and one trusted signer suffices. **Status: specified, not yet implemented** —
+no signing or verification code exists in this repository yet. Nor does a
+crate for `cardano.anchors`, the one profile that declares kept tips and
+observed data. Nothing else in this document is aspirational.
 
 ## Compatibility
 

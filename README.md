@@ -58,6 +58,15 @@ compatibility rules in [`SPEC.md`](SPEC.md#compatibility).
 The blocks profile, `io.txpipe.cardano.blocks`, is specified with its crate,
 in [`stelae-blocks/PROFILE.md`](stelae-blocks/PROFILE.md).
 
+The anchors profile, `cardano.anchors`, is specified in
+[`stelae-anchors/PROFILE.md`](stelae-anchors/PROFILE.md): the off-chain
+metadata files that Cardano pools, DReps and governance actions register by
+hash, one snapshot per epoch. It is an
+[ecosystem profile](SPEC.md#vendor-and-ecosystem-profiles), owned by no
+company, and its data is [observed](SPEC.md#observed-data): a signature on it
+means that every file is valid, not that none is missing. No crate implements
+it yet.
+
 A snapshot's OCI manifest names the envelope `artifactType`
 `application/vnd.stelae.snapshot.v1`. Readers refuse the retired
 `application/vnd.stelae.stele.v1` envelope.
