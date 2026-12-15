@@ -125,7 +125,7 @@ A profile belongs to one of two classes (decision 0095):
 | Data | whatever its vendor defines | what any implementation can produce and read from public chain data and standards |
 | Name | reverse-DNS, `io.txpipe.dolos.cardano` | `<ecosystem>.<dataset>`, `cardano.anchors` |
 | Media-type vendor | a token the vendor controls | the ecosystem: `application/vnd.cardano.stelae.{kind}.v{n}+{codec}` |
-| Defined in | the vendor's own documents | this repository |
+| Defined in | wherever its vendor publishes it | this repository |
 | Owner | the vendor | no company |
 
 Any publisher may publish an ecosystem profile, and none controls its name,
@@ -230,7 +230,9 @@ An inscription lists only its own layers, in two arrays, and both are always
 present:
 
 - `diff` holds the layers every later snapshot of the lineage inherits.
-- `tip` holds the layers that belong to this snapshot alone. It may be empty.
+- `tip` holds the layers that belong to this snapshot alone.
+
+Either may be empty.
 
 The layer set of the snapshot at sequence N is the `diff` of every
 inscription of its lineage up to N, plus the `tip` of N. A diff only adds,
@@ -275,7 +277,9 @@ a snapshot whose blobs have been reclaimed can still be verified by anyone
 holding a copy of it — follow the links back from the latest signed
 inscription, through the inscriptions in between, to that sequence, compare
 the digest, then check the layers against their diffIds. No external trusted
-storage of attestations is required.
+storage of attestations is required. With [observed data](#observed-data) the
+link attests less: which inscriptions the lineage is made of, and not that
+their records are valid.
 
 **Link invariant:** `previous` is omitted from the first inscription of a
 lineage, and is never `null`. A lineage may start at any sequence; its first
@@ -386,7 +390,10 @@ sequence whose blobs or tip were not up. Each step writes the same bytes when
 it is repeated, so a publish that stopped part way is finished by sealing or
 publishing the same sequence again. With [observed data](#observed-data) that
 holds only while the publisher works from the same records: more records make
-another inscription, and the sequence's tags are written once.
+another inscription, and the sequence's tags are written once. Once
+`<tag>.tip` is written, such a publish is finished from the inscription that
+manifest names and the blobs already up, and records obtained since go in the
+next sequence whose expected set has them.
 
 A reader resolves `<tag>`, or `latest`, to the diff manifest and reads the
 inscription it names: the head. When the head's `tip` is not empty, the
@@ -669,6 +676,10 @@ reproducing an inscription:
 2. **A signature means valid, not complete.** It attests that every record is
    valid and that the expected set the snapshot commits to is the chain's. It
    never attests that the snapshot is complete: coverage says what is missing.
+   It covers the snapshot it signs. Through [the link](#the-link) it also fixes
+   the identity of every earlier inscription, but not the validity of their
+   records: each of those snapshots needs a signature of its own, or a check
+   against the chain.
 3. **One honest signer suffices.** An invalid record cannot pass its hash
    check against the chain: any reader sees a content that does not match its
    key, and anyone who holds the chain sees a key that is not expected. More

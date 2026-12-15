@@ -41,8 +41,10 @@ The profile numbers its snapshots as every Cardano profile does (decision
 - `position.epoch` is equal to the sequence.
 
 The **ledger state at the cut** is the state after the transition into epoch N
-and after the first block of epoch N. It is the state a Dolos snapshot at the
-same sequence carries.
+and after the first block of epoch N. A Dolos snapshot at the same sequence is
+taken at this cut, but its rows are not the ledger's entities one for one: it
+may still list a pool, a DRep or a governance action that the ledger has
+already removed. Those are not in the active set.
 
 ## The active set
 
@@ -52,12 +54,13 @@ anchors that the ledger state at the cut holds, per kind.
 | Kind | Anchors in the active set |
 | --- | --- |
 | `anchors-pool` | the metadata anchor of every registered pool, from its parameters in force at the cut. A retiring pool is included until it is retired. |
-| `anchors-drep` | the anchor of every registered DRep, as the ledger holds it: the one its latest registration or update set. An expired DRep is included. |
-| `anchors-proposal` | the anchor of every governance action the ledger has not yet removed |
+| `anchors-drep` | the anchor of every registered DRep, as the ledger holds it: the one its latest registration or update set. An update that carries no anchor clears it. An expired DRep is included. |
+| `anchors-proposal` | the anchor of the proposal procedure, for every governance action the ledger has not yet removed. An action that proposes a constitution also carries the constitution's own anchor, which is not included. |
 
-An entity with no anchor adds nothing. Entities of one kind that register the
-same hash add it once. A hash that two kinds expect is in both sets, and its
-file goes in a layer of each.
+An entity with no anchor adds nothing. Neither does a pool whose metadata hash
+is not 32 bytes long, which the ledger does not rule out. Entities of one kind
+that register the same hash add it once. A hash that two kinds expect is in
+both sets, and its file goes in a layer of each.
 
 The active set is restated whole at every sequence. An anchor whose entity
 left the ledger, or replaced it, is absent from the next snapshot and stays in
@@ -112,6 +115,12 @@ Records run in ascending order of `hash`, compared as bytes, and each hash
 appears once. `blake2b-256(body)` is equal to `hash`, and the first byte of
 `hash` is the layer's shard. A reader refuses a layer that breaks any of these.
 
+An encoded record is at most 16 MiB (16,777,216 bytes), its hash and CBOR
+framing included. The ceiling binds both ends: a publisher does not write a
+larger record, and a reader refuses a layer that holds one. A file that does
+not fit is therefore never published. Its hash stays in the active set, so
+`coverage` counts it as expected and not as present.
+
 The three kinds share this record. What a body means, such as the JSON a
 standard prescribes, is outside the profile: a file that matches its hash is
 valid whatever it contains.
@@ -151,7 +160,8 @@ publisher holds is an observation. This is the profile's policy:
 - **A signature attests validity.** It says that every record is valid and that
   the active set the snapshot commits to is the chain's at that cut. It never
   says that the snapshot is complete. `coverage` says how many files are
-  missing.
+  missing. A signature covers the snapshot it signs, and not the records of the
+  earlier ones that snapshot links to.
 - **One honest signer suffices.** An invalid record cannot pass its hash
   check against the chain. A reader checks each body against its `hash`
   itself, and relies on the signer only for that `hash` being in the active
@@ -172,12 +182,15 @@ amended.
 - **For every file the lineage holds**, read each sequence and take the union
   of the records. A chain walk does not do this: it reads no tip but the
   head's, so each sequence is read as a head, under its own tag. A layer whose
-  `diffId` was already read holds nothing new.
+  `diffId` was already read holds nothing new. A signature on the latest
+  snapshot does not vouch for the records of the others: each needs a
+  signature of its own, or a check of its hashes against the chain.
 
 A reader checks every body against its hash, signed or not. A reader that also
 holds the chain can compute the active set and compare it with
 `expectedDigest`.
 
-Size limits are the consumer's. The profile sets none on a body, and a reader
-applies its own. A body over a reader's limit is one that reader does not use,
-and it does not make the snapshot invalid.
+Below the [record ceiling](#records), size limits are the consumer's. The
+profile sets no lower one, and a reader applies its own. A body over a reader's
+own limit is one that reader does not use, and it does not make the snapshot
+invalid.
