@@ -633,6 +633,12 @@ blocks snapshot.
 The blocks upload goes through the same transport settings as the Dolos snapshot's:
 registry credentials, `--concurrency` and `--direct-s3-config`.
 
+A third Cardano profile, `cardano.anchors`, is specified in
+[`stelae-anchors/PROFILE.md`](../stelae-anchors/PROFILE.md) for a root's
+`anchors` repository. This publisher doesn't write it yet. A registry that hosts
+that repository keeps every tip in it
+([kept tips](../SPEC.md#kept-tips)).
+
 ## Prepared batches
 
 A batch prepares several boundaries before it publishes any, so one index
