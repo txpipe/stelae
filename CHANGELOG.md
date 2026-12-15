@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1] - 2026-12-08
+
+### Build
+
+- Move the Dolos pin to its Pallas 1.5.0-rc.3 build (#52)
+- Move the Dolos pin to its Pallas 1.5.1 build (#53)
+- Refresh dependencies (#55)
+- Move the Dolos pin to pick up recent sync fixes (#54)
+
 ## [0.9.0] - 2026-11-22
 
 ### 🚀 Features
@@ -10,6 +19,10 @@ All notable changes to this project will be documented in this file.
 - Publish the Helm charts as OCI packages on release (#49)
 - Run the publisher chart on a schedule (#50)
 - Check that a network's published snapshots are fresh (#51)
+
+### Release
+
+- V0.9.0
 
 ## [0.8.0] - 2026-11-21
 
