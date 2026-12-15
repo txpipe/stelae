@@ -296,10 +296,10 @@ fn a_refused_record_leaves_the_layer_as_it_was() {
 
 /// The ceiling is on the encoded record: the body's 5-byte and the hash's
 /// 2-byte CBOR heads and the array's own byte count against it.
+const FRAMING: usize = 1 + 2 + 32 + 5;
+
 #[test]
 fn a_record_over_the_ceiling_is_refused() {
-    const FRAMING: usize = 1 + 2 + 32 + 5;
-
     for (len, fits) in [
         (DEFAULT_MAX_RECORD - FRAMING, true),
         (DEFAULT_MAX_RECORD - FRAMING + 1, false),
@@ -310,6 +310,66 @@ fn a_record_over_the_ceiling_is_refused() {
         let written = write_layer(&Discarding, Kind::Pool, scope, 1, [record]);
 
         match written {
+            Ok(_) => assert!(fits, "{len}"),
+            Err(Error::Stelae(stelae::Error::RecordTooLarge { .. })) => assert!(!fits, "{len}"),
+            Err(other) => panic!("{len}: {other:?}"),
+        }
+    }
+}
+
+/// The profile as a writer with no record ceiling would implement it.
+struct Unbounded;
+
+impl Profile for Unbounded {
+    fn name(&self) -> &str {
+        AnchorsProfile.name()
+    }
+
+    fn version(&self) -> u64 {
+        AnchorsProfile.version()
+    }
+
+    fn kinds(&self) -> &[&str] {
+        AnchorsProfile.kinds()
+    }
+
+    fn layer_media_type(&self, kind: &str) -> Result<String, stelae::Error> {
+        AnchorsProfile.layer_media_type(kind)
+    }
+
+    fn tag_for_sequence(&self, sequence: u64) -> Result<String, stelae::Error> {
+        AnchorsProfile.tag_for_sequence(sequence)
+    }
+
+    fn max_record(&self) -> usize {
+        usize::MAX
+    }
+}
+
+/// A reader takes the largest record a writer may write, and refuses a larger
+/// one that some other writer let through.
+#[test]
+fn the_reader_holds_the_writers_ceiling() {
+    for (len, fits) in [
+        (DEFAULT_MAX_RECORD - FRAMING, true),
+        (DEFAULT_MAX_RECORD - FRAMING + 1, false),
+    ] {
+        let body = vec![0; len];
+        let record = AnchorRecord::new(body_hash(&body), body);
+        let scope = ShardScope::new(2, shard_of(&record.hash));
+
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = SnapshotDir::create(dir.path().join("snapshot")).unwrap();
+        let spec = scope.layer_spec(Kind::Pool).unwrap();
+        let mut sink = snapshot.layer_sink(&Unbounded, &spec, 1).unwrap();
+        sink.write_record(&record::encode(&record).unwrap())
+            .unwrap();
+        let written = sink.finish().unwrap();
+
+        let blob = File::open(snapshot.blob_path(&written.digests.blob_digest)).unwrap();
+        let read = AnchorsReader::open(blob, &written.descriptor).and_then(AnchorsReader::finish);
+
+        match read {
             Ok(_) => assert!(fits, "{len}"),
             Err(Error::Stelae(stelae::Error::RecordTooLarge { .. })) => assert!(!fits, "{len}"),
             Err(other) => panic!("{len}: {other:?}"),
