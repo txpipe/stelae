@@ -33,6 +33,8 @@ const WINDOW: u64 = 3;
 const ROOT: &str = "cardano/killed";
 /// Its Dolos repository, which the kills are about.
 const NAME: &str = "cardano/killed/dolos";
+/// Its anchors repository.
+const ANCHORS_NAME: &str = "cardano/killed/anchors";
 const PATIENCE: Duration = Duration::from_secs(900);
 const SIGKILL: i32 = 9;
 
@@ -61,7 +63,16 @@ struct Run {
 
 impl Run {
     fn new() -> Self {
-        let node = CHAIN.node();
+        Self::build(false)
+    }
+
+    fn new_with_anchors() -> Self {
+        Self::build(true)
+    }
+
+    fn build(anchors_enabled: bool) -> Self {
+        let mut node = CHAIN.node();
+        node.anchors.enabled = anchors_enabled;
         let download = CHAIN.write_immutable(&node);
         let config = node.write_config();
         let registry = tempfile::tempdir().unwrap();
@@ -443,4 +454,74 @@ fn a_kill_as_the_last_seal_lands_converges_without_another_upload() {
     let journal = batch::dir_in(run.storage()).join("journal.json");
     assert!(journal.exists(), "the kill left nothing to recover");
     run.rerun_converges_without_another_upload();
+}
+
+/// Killing the publisher between `epoch-2` and `latest` on the anchors
+/// repository leaves the held tag under an older `latest`; resuming validates
+/// the held tag, moves `latest` and finishes the lineage with no gap.
+#[test]
+fn a_kill_between_anchors_sequence_and_latest_resumes_with_no_gap() {
+    use stelae::SnapshotReader as _;
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+
+    let run = Run::new_with_anchors();
+    run.loopback.rule(from_the_nth(
+        |request| {
+            request.method == "PUT"
+                && request
+                    .path
+                    .ends_with(&format!("/{ANCHORS_NAME}/manifests/latest"))
+        },
+        2,
+        Verdict::HoldUnserved,
+    ));
+    let mut child = run.spawn();
+    run.kill_on_hold(&mut child);
+
+    assert!(
+        run.loopback.manifest(ANCHORS_NAME, "epoch-2").is_some(),
+        "epoch-2 should have been written before the kill: {}",
+        run.log()
+    );
+    assert_eq!(
+        run.loopback.manifest(ANCHORS_NAME, "latest"),
+        run.loopback.manifest(ANCHORS_NAME, "epoch-1"),
+        "latest should still be at epoch-1: {}",
+        run.log()
+    );
+
+    // Rerun and verify the whole anchors lineage converges gap-free.
+    run.rerun_converges();
+
+    let scratch = tempfile::tempdir().unwrap();
+    let read = open_repository(&run.loopback.repository(ANCHORS_NAME), scratch.path());
+    let mut prev_digest = None;
+    for seq in 1..=UNTIL {
+        let snap = read.pull_sequence(&AnchorsProfile, seq).unwrap();
+        let report = validate(&snap, &Expected::default()).unwrap();
+        assert!(report.is_valid(), "epoch-{seq}: {report:?}");
+        let ins = snap.read_inscription().unwrap();
+        assert_eq!(ins.sequence, seq);
+        let expected_prev = prev_digest.map(|d| stelae::inscription::Link {
+            sequence: seq - 1,
+            inscription_digest: d,
+        });
+        assert_eq!(ins.previous, expected_prev, "epoch-{seq}");
+        prev_digest = Some(ins.digest().unwrap());
+    }
+    assert_eq!(
+        read.pull_latest(&AnchorsProfile)
+            .unwrap()
+            .read_inscription()
+            .unwrap()
+            .sequence,
+        UNTIL
+    );
+    assert!(
+        stelae_cardano::anchors::list_captured_sets(&stelae_cardano::anchors::captured_dir(
+            run.storage()
+        ))
+        .unwrap()
+        .is_empty()
+    );
 }

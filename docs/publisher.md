@@ -9,10 +9,12 @@ No command starts or shells out to a Dolos executable.
 ## Source and dependency identity
 
 Every Dolos crate in the publisher's dependency graph, normal and dev, is
-pinned to `2425d4eb3188b3d9c63c64fe32516aa55caf47db`, the merge of
-[PR 1756](https://github.com/txpipe/dolos/pull/1756), which builds Dolos on
-Pallas `1.5.2`; the publisher requires that same Pallas, so the graph
-holds one. It records and admits
+pinned to `5d3f8974abd9ca9d454e3855ed287ab431434675`, the merge of
+[PR 1792](https://github.com/txpipe/dolos/pull/1792), which adds
+`active_anchors` and `candidate_anchors` on `SnapshotSource` atop
+[PR 1756](https://github.com/txpipe/dolos/pull/1756) (Pallas `1.5.2`); the
+publisher requires that same Pallas, so the graph holds one. It records and
+admits
 the `v2-beta.1` store contract
 ([PR 1646](https://github.com/txpipe/dolos/pull/1646)), so it opens only
 stores and configurations that name `v2-beta.1` (see
@@ -51,9 +53,9 @@ Stores synced before that range lack its `state-datums` counts, and
 relabeling them would not add them, so delete a claim kept from before it
 rather than relabel it (see
 [publisher-packaging.md](publisher-packaging.md)). The normative profile is
-[`crates/snapshot/PROFILE.md`](https://github.com/txpipe/dolos/blob/2425d4eb3188b3d9c63c64fe32516aa55caf47db/crates/snapshot/PROFILE.md)
+[`crates/snapshot/PROFILE.md`](https://github.com/txpipe/dolos/blob/5d3f8974abd9ca9d454e3855ed287ab431434675/crates/snapshot/PROFILE.md)
 at the pinned commit, and the preparation contract this host consumes is
-[`docs/contracts/export-preparation.md`](https://github.com/txpipe/dolos/blob/2425d4eb3188b3d9c63c64fe32516aa55caf47db/docs/contracts/export-preparation.md).
+[`docs/contracts/export-preparation.md`](https://github.com/txpipe/dolos/blob/5d3f8974abd9ca9d454e3855ed287ab431434675/docs/contracts/export-preparation.md).
 
 Like every revision since the publisher retirement of
 [PR 1335](https://github.com/txpipe/dolos/pull/1335), the pin retains the
@@ -498,7 +500,7 @@ Each store records the Dolos store contract it was created under, and the
 configuration's `compatibility` names one too. An image whose Dolos records a
 newer contract refuses the older stores and configuration, so it opens the
 claim only after both stores are relabeled to that contract (Dolos's
-[`store relabel`](https://github.com/txpipe/dolos/blob/2425d4eb3188b3d9c63c64fe32516aa55caf47db/xtask/README.md#store-relabel))
+[`store relabel`](https://github.com/txpipe/dolos/blob/5d3f8974abd9ca9d454e3855ed287ab431434675/xtask/README.md#store-relabel))
 and `compatibility` is updated. A prepared bundle records the contract it was
 captured under, and the new image refuses one captured under the old, so stop
 the publisher at a boundary with no prepared batch under `.stelae-batch/`.

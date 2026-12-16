@@ -1153,3 +1153,72 @@ fn freshness_help_names_its_deadline_and_exit_codes() {
         assert!(help.contains(status), "{status}: {help}");
     }
 }
+
+#[test]
+fn publish_to_directory_writes_validating_anchors_when_enabled() {
+    use stelae::{dir::SnapshotDir, SnapshotReader as _};
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+
+    let mut node = Node::new();
+    let (genesis, first) = node.replay_to_the_first_boundary();
+    let root = node.path().join("root");
+
+    // Disabled by default: `publish --output-dir` creates no `anchors` layout.
+    let disabled_root = node.path().join("disabled");
+    let out = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(node.write_config())
+        .args(["publish", "--output-dir"])
+        .arg(&disabled_root)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr_words(&out));
+    assert!(!disabled_root.join("anchors").exists());
+
+    // Enabled in config: two consecutive preview boundaries produce validating
+    // epoch-1 and epoch-2 snapshots in `<root>/anchors`.
+    node.anchors.enabled = true;
+    let config = node.write_config();
+
+    let out_1 = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&config)
+        .args(["publish", "--output-dir"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out_1), 0, "{}", stderr_words(&out_1));
+
+    node.replay_to_the_second_boundary(&genesis, &first);
+    let out_2 = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&config)
+        .args(["publish", "--output-dir"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(code(&out_2), 0, "{}", stderr_words(&out_2));
+
+    let dir = SnapshotDir::open(root.join("anchors")).unwrap();
+    let snap_1 = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let snap_2 = dir.pull_sequence(&AnchorsProfile, 2).unwrap();
+    assert!(validate(&snap_1, &Expected::default()).unwrap().is_valid());
+    assert!(validate(&snap_2, &Expected::default()).unwrap().is_valid());
+    let ins_1 = snap_1.read_inscription().unwrap();
+    let ins_2 = snap_2.read_inscription().unwrap();
+    assert_eq!(
+        ins_2.previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: ins_1.digest().unwrap(),
+        })
+    );
+    assert_eq!(
+        dir.pull_latest(&AnchorsProfile)
+            .unwrap()
+            .read_inscription()
+            .unwrap()
+            .sequence,
+        2
+    );
+}

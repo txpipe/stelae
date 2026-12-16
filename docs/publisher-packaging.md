@@ -49,7 +49,7 @@ custom provenance files.
 ## Candidate identity
 
 A candidate is the tuple of the full Stelae commit, committed `Cargo.lock`,
-Dolos revision `2425d4eb3188b3d9c63c64fe32516aa55caf47db` (fjall built from the
+Dolos revision `5d3f8974abd9ca9d454e3855ed287ab431434675` (fjall built from the
 txpipe fork, see
 [publisher.md](publisher.md#source-and-dependency-identity)),
 chart source at that same Stelae

@@ -83,6 +83,7 @@ pub fn seal_blank_blocks<W: stelae::SnapshotWriter>(
 pub struct Node {
     pub root: tempfile::TempDir,
     pub config: RootConfig,
+    pub anchors: crate::config::AnchorsConfig,
 }
 
 impl Node {
@@ -105,7 +106,11 @@ impl Node {
         let path = root.path().join("dolos.toml");
         std::fs::write(&path, document).unwrap();
         let config = crate::config::load(Some(&path)).unwrap();
-        Self { root, config }
+        Self {
+            root,
+            config,
+            anchors: crate::config::AnchorsConfig::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -132,7 +137,14 @@ impl Node {
     /// Write this configuration where a process reads it from.
     pub fn write_config(&self) -> PathBuf {
         let path = self.config_path();
-        let document = toml::Value::try_from(&self.config).unwrap();
+        let mut document = toml::Value::try_from(&self.config).unwrap();
+        if self.anchors.enabled {
+            let anchors = toml::Value::try_from(&self.anchors).unwrap();
+            document
+                .as_table_mut()
+                .unwrap()
+                .insert("anchors".to_owned(), anchors);
+        }
         std::fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
         path
     }

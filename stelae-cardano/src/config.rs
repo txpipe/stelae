@@ -5,21 +5,85 @@
 //! Mithril aggregator to trust — arrives here as values and is resolved the
 //! way Dolos resolves it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dolos_cardano::networks::ResolvedNetwork;
 use dolos_core::{
-    config::{ConfigError, HistoryMode, RootConfig},
+    config::{ConfigError, HistoryMode, RootConfig, DEFAULT_CONFIG_FILE},
     ChainError, Genesis,
 };
 use dolos_mithril::MithrilSource;
+use serde::{Deserialize, Serialize};
+
+/// Anchors publication settings, under `[anchors]` in the publisher's
+/// configuration file. Disabled by default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnchorsConfig {
+    pub enabled: bool,
+}
+
+/// The Dolos configuration together with publisher-only sections beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublisherConfig {
+    pub dolos: RootConfig,
+    pub anchors: AnchorsConfig,
+}
 
 /// Load the configuration as Dolos does — `path`, else `./dolos.toml`, with
 /// `DOLOS_` and `__` environment overrides — and refuse a network name the
-/// catalog does not know.
+/// catalog does not know. Publisher-only sections such as `[anchors]` are
+/// accepted and parsed separately by [`load_publisher`].
 // Dolos's own error, returned as its loader returns it.
 #[allow(clippy::result_large_err)]
 pub fn load(path: Option<&Path>) -> Result<RootConfig, ConfigError> {
+    load_publisher(path).map(|loaded| loaded.dolos)
+}
+
+/// Load the Dolos configuration together with publisher-only sections such as
+/// `[anchors]`.
+#[allow(clippy::result_large_err)]
+pub fn load_publisher(path: Option<&Path>) -> Result<PublisherConfig, ConfigError> {
+    let target = path.unwrap_or(Path::new(DEFAULT_CONFIG_FILE));
+    let mut table = match std::fs::read_to_string(target)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+    {
+        Some(table) if table.contains_key("anchors") => table,
+        _ => {
+            return load_dolos(path).map(|dolos| PublisherConfig {
+                dolos,
+                anchors: AnchorsConfig::default(),
+            });
+        }
+    };
+
+    let anchors: AnchorsConfig = table
+        .remove("anchors")
+        .expect("checked above")
+        .try_into()
+        .map_err(|error| ConfigError::invalid(["anchors"], format!("in `[anchors]`, {error}")))?;
+
+    resolve_relative_genesis_paths(&mut table, target);
+    let stripped = toml::to_string(&table)
+        .map_err(|error| ConfigError::invalid(["anchors"], error.to_string()))?;
+    let mut temp = tempfile::NamedTempFile::new()
+        .map_err(|error| ConfigError::invalid(["anchors"], error.to_string()))?;
+    std::io::Write::write_all(&mut temp, stripped.as_bytes())
+        .map_err(|error| ConfigError::invalid(["anchors"], error.to_string()))?;
+
+    let dolos = load_dolos(Some(temp.path())).map_err(|error| match error {
+        ConfigError::Read { source, .. } => ConfigError::Read {
+            path: target.to_path_buf(),
+            source,
+        },
+        other => other,
+    })?;
+    Ok(PublisherConfig { dolos, anchors })
+}
+
+#[allow(clippy::result_large_err)]
+fn load_dolos(path: Option<&Path>) -> Result<RootConfig, ConfigError> {
     dolos_core::config::load_checked(path, |config| {
         ResolvedNetwork::resolve(&config.chain)
             .map(|_| ())
@@ -31,6 +95,39 @@ pub fn load(path: Option<&Path>) -> Result<RootConfig, ConfigError> {
         }
         error => error,
     })
+}
+
+/// Keep relative `[chain.cardano.genesis]` paths anchored to `target`'s
+/// directory when a stripped copy is parsed through a temporary file.
+fn resolve_relative_genesis_paths(table: &mut toml::Table, target: &Path) {
+    let base: PathBuf = match target.parent() {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) if !dir.as_os_str().is_empty() => std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf()),
+        _ => match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(_) => return,
+        },
+    };
+    let Some(genesis) = table
+        .get_mut("chain")
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|chain| chain.get_mut("cardano"))
+        .and_then(toml::Value::as_table_mut)
+        .and_then(|cardano| cardano.get_mut("genesis"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return;
+    };
+    for key in ["byron_path", "shelley_path", "alonzo_path", "conway_path"] {
+        if let Some(toml::Value::String(raw)) = genesis.get_mut(key) {
+            let p = Path::new(raw.as_str());
+            if p.is_relative() {
+                *raw = base.join(p).display().to_string();
+            }
+        }
+    }
 }
 
 /// Where the publisher takes each section Dolos moved out of the file. A
@@ -278,5 +375,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("--mithril-genesis-vkey"), "{error}");
+    }
+
+    #[test]
+    fn anchors_defaults_off_and_loads_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dolos.toml");
+        let base = "compatibility = \"v2-beta.1\"\n[chain]\nprotocol = \"cardano\"\nnetwork = \"preview\"\n";
+
+        std::fs::write(&path, base).unwrap();
+        let default = load_publisher(Some(&path)).unwrap();
+        assert!(!default.anchors.enabled);
+
+        std::fs::write(&path, format!("{base}\n[anchors]\nenabled = true\n")).unwrap();
+        let enabled = load_publisher(Some(&path)).unwrap();
+        assert!(enabled.anchors.enabled);
+
+        std::fs::write(&path, format!("{base}\n[anchors]\nunknown = 1\n")).unwrap();
+        let err = load_publisher(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("[anchors]"), "{err}");
+
+        std::fs::write(&path, format!("{base}\n[anchors]\nenabled = \"yes\"\n")).unwrap();
+        let err = load_publisher(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("[anchors]"), "{err}");
+
+        // Relative genesis paths stay anchored to the config file's directory.
+        let custom = dir.path().join("custom.toml");
+        std::fs::write(
+            &custom,
+            "compatibility = \"v2-beta.1\"\n\
+             [chain]\nprotocol = \"cardano\"\nnetwork = \"custom\"\n\
+             [chain.cardano]\nmagic = 42\nis_testnet = true\n\
+             [chain.cardano.genesis]\n\
+             byron_path = \"byron.json\"\n\
+             shelley_path = \"shelley.json\"\n\
+             alonzo_path = \"alonzo.json\"\n\
+             conway_path = \"conway.json\"\n\
+             [upstream]\npeer_address = \"peer.invalid:3001\"\n\
+             [anchors]\nenabled = true\n",
+        )
+        .unwrap();
+        let loaded = load_publisher(Some(&custom)).unwrap();
+        assert!(loaded.anchors.enabled);
+        let genesis_cfg = &loaded.dolos.chain.cardano.as_ref().unwrap().genesis;
+        assert_eq!(genesis_cfg.shelley_path, dir.path().join("shelley.json"));
     }
 }

@@ -214,6 +214,12 @@ struct Calls {
     stage_attempts: Cell<u32>,
     /// Fail every read of the source's height this way.
     source_fails: Cell<Option<SourceFailure>>,
+    /// Enable anchors capture and publish in the driver.
+    anchors_enabled: Cell<bool>,
+    /// Fail `active_anchors` once at this epoch.
+    active_anchors_fail_at: Cell<Option<u64>>,
+    anchors_published: RefCell<Vec<stelae_cardano::anchors::SequenceReport>>,
+    anchors_failed: RefCell<Vec<(u64, String)>>,
 }
 
 type SourceFailure = fn(&Calls) -> backfill::Error;
@@ -276,6 +282,18 @@ impl<S: SnapshotSource> SnapshotSource for Counted<'_, S> {
         plan: &Plan,
     ) -> Result<dolos_snapshot::boundary::Boundary, dolos_snapshot::Error> {
         self.inner.boundary(plan)
+    }
+    fn active_anchors(
+        &self,
+        epoch: u64,
+    ) -> Result<dolos_snapshot::source::ActiveAnchors, dolos_snapshot::Error> {
+        if self.calls.active_anchors_fail_at.get() == Some(epoch) {
+            self.calls.active_anchors_fail_at.set(None);
+            let unread =
+                dolos_core::StateError::InternalStoreError("anchors read failed".to_owned());
+            return Err(dolos_snapshot::Error::Chain(unread.into()));
+        }
+        self.inner.active_anchors(epoch)
     }
     fn publish_directory(
         &self,
@@ -565,6 +583,8 @@ struct Repository {
     /// The payloads the batch held as each sequence was published.
     payloads: RefCell<Vec<(u64, usize)>>,
     batch_dir: PathBuf,
+    anchors_dir: RefCell<Option<PathBuf>>,
+    anchors_fail_calls: Cell<u32>,
 }
 
 impl Repository {
@@ -730,6 +750,30 @@ impl backfill::Publish for Repository {
             _ => Ok(committed),
         }
     }
+
+    fn anchors(
+        &self,
+        work_dir: &Path,
+    ) -> Result<stelae_cardano::anchors::DrainReport, backfill::Error> {
+        let remaining = self.anchors_fail_calls.get();
+        if remaining > 0 {
+            self.anchors_fail_calls.set(remaining - 1);
+            return Err(backfill::Error::caller(io::Error::other(
+                "injected anchors publish failure",
+            )));
+        }
+        let Some(dir) = self.anchors_dir.borrow().clone() else {
+            return Ok(stelae_cardano::anchors::DrainReport::default());
+        };
+        let repo = stelae_cardano::anchors::AnchorsRepo::open_directory(dir)
+            .map_err(backfill::Error::caller)?;
+        stelae_cardano::anchors::publish_pending(
+            &repo,
+            work_dir,
+            &mut stelae_cardano::anchors::no_extra_bodies,
+        )
+        .map_err(backfill::Error::caller)
+    }
 }
 
 /// A publisher answering as `inner`, whose publications go through `finalize`:
@@ -775,6 +819,13 @@ impl backfill::Publish for Around<'_> {
     ) -> Result<Committed, backfill::Error> {
         (self.finalize)(finalizing, predecessor, source)
     }
+
+    fn anchors(
+        &self,
+        work_dir: &Path,
+    ) -> Result<stelae_cardano::anchors::DrainReport, backfill::Error> {
+        self.inner.anchors(work_dir)
+    }
 }
 
 struct Frontier<'a>(&'a Calls);
@@ -782,6 +833,17 @@ struct Frontier<'a>(&'a Calls);
 impl backfill::Replay for Frontier<'_> {
     fn frontiers(&self, frontiers: &Frontiers) {
         self.0.frontiers.borrow_mut().push(frontiers.clone());
+    }
+
+    fn anchors_published(&self, report: &stelae_cardano::anchors::SequenceReport) {
+        self.0.anchors_published.borrow_mut().push(*report);
+    }
+
+    fn anchors_failed(&self, failures: u64, error: &str) {
+        self.0
+            .anchors_failed
+            .borrow_mut()
+            .push((failures, error.to_owned()));
     }
 }
 
@@ -824,6 +886,8 @@ impl<'a> Rig<'a> {
                 named_blocks: RefCell::default(),
                 payloads: RefCell::default(),
                 batch_dir,
+                anchors_dir: RefCell::new(None),
+                anchors_fail_calls: Cell::new(0),
             },
             calls,
             runtime: tokio::runtime::Builder::new_current_thread()
@@ -935,6 +999,9 @@ impl<'a> Rig<'a> {
                 repository: self.named.borrow().clone(),
                 room: &room,
                 observer: &observer,
+            },
+            anchors: stelae_cardano::config::AnchorsConfig {
+                enabled: calls.anchors_enabled.get(),
             },
         };
         match drain || limits.is_one() {
@@ -5808,6 +5875,7 @@ mod blocks_publishing {
                     room: &room,
                     observer: &self.observer,
                 },
+                anchors: Default::default(),
             };
             driver.run()
         }
@@ -6631,4 +6699,113 @@ mod blocks_publishing {
             });
         }
     }
+}
+
+#[test]
+fn an_anchors_failure_at_one_boundary_is_published_from_its_captured_set_after_replay_moves_on() {
+    use stelae::{dir::SnapshotDir, SnapshotReader as _};
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+
+    let chain = Chain::spanning(6);
+
+    // Batch of one: anchors publish fails at boundary 1 while Dolos publishes
+    // normally; replay advances to boundary 2 and boundary 2 drains both 1 and 2
+    // from their captured sets even though the stores no longer stand at cut 1.
+    let rig = Rig::new(&chain);
+    let anchors_dir = rig.node.path().join("anchors-one");
+    rig.calls.anchors_enabled.set(true);
+    *rig.repository.anchors_dir.borrow_mut() = Some(anchors_dir.clone());
+    rig.repository.anchors_fail_calls.set(1);
+
+    let outcome = rig.run(Limits::ONE, Some(2)).unwrap();
+    assert_eq!(outcome, Outcome::UntilEpoch { sequence: 2 });
+    assert_eq!(rig.calls.published.get(), 2);
+    assert_eq!(rig.calls.anchors_failed.borrow().len(), 1);
+    assert_eq!(rig.calls.anchors_failed.borrow()[0].0, 1);
+
+    let published: Vec<u64> = rig
+        .calls
+        .anchors_published
+        .borrow()
+        .iter()
+        .map(|r| r.sequence)
+        .collect();
+    assert_eq!(published, vec![1, 2]);
+    assert!(
+        stelae_cardano::anchors::list_captured_sets(&stelae_cardano::anchors::captured_dir(
+            &rig.node.config.storage.path
+        ))
+        .unwrap()
+        .is_empty()
+    );
+
+    let dir = SnapshotDir::open(&anchors_dir).unwrap();
+    let snap_1 = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let snap_2 = dir.pull_sequence(&AnchorsProfile, 2).unwrap();
+    assert!(validate(&snap_1, &Expected::default()).unwrap().is_valid());
+    assert!(validate(&snap_2, &Expected::default()).unwrap().is_valid());
+    assert_eq!(
+        snap_2.read_inscription().unwrap().previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: snap_1.read_inscription().unwrap().digest().unwrap(),
+        })
+    );
+
+    // Batched run: anchors fails after the batch flushes Dolos 1 and 2; the
+    // next run finds Dolos already at 2 and drains the captured sets 1 and 2.
+    let batched = Rig::new(&chain);
+    let batched_anchors = batched.node.path().join("anchors-batched");
+    batched.calls.anchors_enabled.set(true);
+    *batched.repository.anchors_dir.borrow_mut() = Some(batched_anchors.clone());
+    batched.repository.anchors_fail_calls.set(1);
+
+    let outcome = batched.drain(limits(2), Some(2)).unwrap();
+    assert_eq!(outcome, Outcome::UntilEpoch { sequence: 2 });
+    assert_eq!(batched.repository.uploaded.borrow().as_slice(), &[1, 2]);
+    assert_eq!(batched.calls.anchors_failed.borrow().len(), 1);
+    assert_eq!(
+        stelae_cardano::anchors::list_captured_sets(&stelae_cardano::anchors::captured_dir(
+            &batched.node.config.storage.path
+        ))
+        .unwrap()
+        .len(),
+        2
+    );
+
+    let rerun = batched.drain(limits(2), Some(2)).unwrap();
+    assert_eq!(rerun, Outcome::UntilEpoch { sequence: 2 });
+    let dir = SnapshotDir::open(&batched_anchors).unwrap();
+    assert!(dir.pull_sequence(&AnchorsProfile, 1).is_ok());
+    assert!(dir.pull_sequence(&AnchorsProfile, 2).is_ok());
+}
+
+#[test]
+fn dolos_publish_is_unaffected_by_injected_active_anchors_capture_failure() {
+    use stelae::dir::SnapshotDir;
+    use stelae_anchors::AnchorsProfile;
+
+    let chain = Chain::spanning(6);
+    let rig = Rig::new(&chain);
+    let anchors_dir = rig.node.path().join("anchors-capture-fail");
+    rig.calls.anchors_enabled.set(true);
+    rig.calls.active_anchors_fail_at.set(Some(1));
+    *rig.repository.anchors_dir.borrow_mut() = Some(anchors_dir.clone());
+
+    let outcome = rig.drain(limits(2), Some(2)).unwrap();
+    assert_eq!(outcome, Outcome::UntilEpoch { sequence: 2 });
+    assert_eq!(rig.repository.uploaded.borrow().as_slice(), &[1, 2]);
+    assert_eq!(rig.calls.anchors_failed.borrow().len(), 1);
+    assert!(
+        rig.calls.anchors_failed.borrow()[0]
+            .1
+            .contains("anchors read failed"),
+        "{:?}",
+        rig.calls.anchors_failed.borrow()
+    );
+
+    // Sequence 1 was never turned into an empty set; only sequence 2 was written.
+    let dir = SnapshotDir::open(&anchors_dir).unwrap();
+    assert!(dir.pull_sequence(&AnchorsProfile, 1).is_err());
+    assert!(dir.pull_sequence(&AnchorsProfile, 2).is_ok());
 }

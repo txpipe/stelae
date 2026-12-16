@@ -30,6 +30,7 @@
 //! the window.
 
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -57,10 +58,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{
+    anchors,
     batch::{
         self, Admission, Batch, Committed, Flush, Frontiers, Held, Limits, Position, START_OVER,
     },
     blocks::{self, EpochFiles},
+    config::AnchorsConfig,
     publisher::{BackfillPublisher, PolicyError, RepositoryPublish},
 };
 
@@ -336,6 +339,12 @@ pub trait Replay {
     fn frontiers(&self, frontiers: &Frontiers) {
         let _ = frontiers;
     }
+    fn anchors_published(&self, report: &anchors::SequenceReport) {
+        let _ = report;
+    }
+    fn anchors_failed(&self, failures: u64, error: &str) {
+        let _ = (failures, error);
+    }
 }
 
 impl Replay for () {}
@@ -369,6 +378,11 @@ pub trait Publish {
         predecessor: Option<&Committed>,
         source: &dyn SnapshotSource,
     ) -> Result<Committed, Error>;
+    /// Drain captured anchors sets from `work_dir` in ascending sequence order.
+    fn anchors(&self, work_dir: &Path) -> Result<anchors::DrainReport, Error> {
+        let _ = work_dir;
+        Ok(anchors::DrainReport::default())
+    }
 }
 
 /// What a publication of `plan` following `previous` links to, without a
@@ -568,6 +582,7 @@ pub struct Driver<'a, W: Workspace> {
     pub check_stores: &'a dyn Fn() -> Result<(), Error>,
     pub publish: &'a dyn Publish,
     pub batching: Batching<'a>,
+    pub anchors: AnchorsConfig,
 }
 
 /// How a run batches, and what it needs to beyond a batch of one.
@@ -599,6 +614,7 @@ pub struct Options {
     pub skip_validation: bool,
     pub mithril: MithrilSource,
     pub limits: Limits,
+    pub anchors: AnchorsConfig,
 }
 
 impl Options {
@@ -705,6 +721,7 @@ pub fn run(
             room: &batch::volume_has_room,
             observer,
         },
+        anchors: options.anchors.clone(),
     };
     driver.run()
 }
@@ -858,14 +875,26 @@ impl<W: Workspace> Driver<'_, W> {
         if self.batching.limits.is_one() {
             return self.run_one();
         }
+        let failures = Cell::new(0u64);
         loop {
-            match self.prepare() {
-                Ok(Outcome::BatchReady { .. }) => self.flush()?,
-                Ok(outcome) => return Ok(outcome),
+            match self.prepare_with(&failures) {
+                Ok(Outcome::BatchReady { .. }) => {
+                    self.flush()?;
+                    self.drain_anchors(&failures);
+                }
+                Ok(outcome) => {
+                    if failures.get() == 0 {
+                        self.drain_anchors(&failures);
+                    }
+                    return Ok(outcome);
+                }
                 Err(failure) if failure.is_source_failure() && !self.aborted() => {
                     warn!(error = %failure, "reading the source failed");
                     return Err(match self.flush_open_batch() {
-                        Ok(()) => failure,
+                        Ok(()) => {
+                            self.drain_anchors(&failures);
+                            failure
+                        }
                         Err(flush) => Error::SourceAndFlush {
                             failure: Box::new(failure),
                             flush: Box::new(flush),
@@ -897,8 +926,49 @@ impl<W: Workspace> Driver<'_, W> {
 
     /// Prepare until a batch closes, which publishes nothing.
     pub fn prepare(&self) -> Result<Outcome, Error> {
+        let failures = Cell::new(0u64);
+        self.prepare_with(&failures)
+    }
+
+    fn prepare_with(&self, failures: &Cell<u64>) -> Result<Outcome, Error> {
         let width = self.begin()?;
-        self.run_batched(width)
+        self.run_batched(width, failures)
+    }
+
+    fn capture_anchors(&self, source: &dyn SnapshotSource, sequence: u64, failures: &Cell<u64>) {
+        if !self.anchors.enabled {
+            return;
+        }
+        if let Err(error) = anchors::capture(
+            source,
+            &self.batching.storage_path,
+            self.genesis.network_magic(),
+            sequence,
+        ) {
+            let count = failures.get() + 1;
+            failures.set(count);
+            warn!(sequence, failures = count, error = %error, "anchors capture failed");
+            self.replay.anchors_failed(count, &error.to_string());
+        }
+    }
+
+    fn drain_anchors(&self, failures: &Cell<u64>) {
+        if !self.anchors.enabled {
+            return;
+        }
+        match self.publish.anchors(&self.batching.storage_path) {
+            Ok(report) => {
+                for sequence in &report.sequences {
+                    self.replay.anchors_published(sequence);
+                }
+            }
+            Err(error) => {
+                let count = failures.get() + 1;
+                failures.set(count);
+                warn!(failures = count, error = %error, "anchors publish failed");
+                self.replay.anchors_failed(count, &error.to_string());
+            }
+        }
     }
 
     /// What every run asks first, and the geometry it replays by.
@@ -919,17 +989,18 @@ impl<W: Workspace> Driver<'_, W> {
         let width = self.begin()?;
         batch::clear_if_drained(&self.batching.storage_path)?;
         batch::refuse_pending(&self.batching.storage_path)?;
+        let failures = Cell::new(0u64);
 
         loop {
             if self.aborted() {
                 return Err(Error::Interrupted);
             }
-            let (target, prune) = match self.publish_pending(width)? {
+            let (target, prune) = match self.publish_pending(width, &failures)? {
                 Step::Done { sequence } => return Ok(Outcome::UntilEpoch { sequence }),
                 Step::Ready(_) => unreachable!("a batch of one has nothing to close"),
                 Step::Extend { target, prune } => (target, prune),
             };
-            match self.extend(target, prune, width, None)? {
+            match self.extend(target, prune, width, None, &failures)? {
                 // Its blocks snapshot reads the files the boundary closed, so
                 // they go once its snapshot is published, at the next turn.
                 Advance::Boundary { .. } => {}
@@ -939,7 +1010,7 @@ impl<W: Workspace> Driver<'_, W> {
         }
     }
 
-    fn run_batched(&self, width: u64) -> Result<Outcome, Error> {
+    fn run_batched(&self, width: u64, failures: &Cell<u64>) -> Result<Outcome, Error> {
         let immutable_dir = self.immutable_dir();
         let mut batch = self.open_batch()?;
         let mut unchecked = !batch.is_empty();
@@ -950,12 +1021,12 @@ impl<W: Workspace> Driver<'_, W> {
             if self.aborted() {
                 return Err(Error::Interrupted);
             }
-            let (target, prune) = match self.settle(&mut batch, &mut unchecked)? {
+            let (target, prune) = match self.settle(&mut batch, &mut unchecked, failures)? {
                 Step::Done { sequence } => return Ok(Outcome::UntilEpoch { sequence }),
                 Step::Ready(flush) => return Ok(self.ready(&batch, flush)),
                 Step::Extend { target, prune } => (target, prune),
             };
-            match self.extend(target, prune, width, Some(&mut batch))? {
+            match self.extend(target, prune, width, Some(&mut batch), failures)? {
                 Advance::Boundary {
                     cursor_slot,
                     capture,
@@ -1312,9 +1383,14 @@ impl<W: Workspace> Driver<'_, W> {
     /// Hold the stores to the journal and capture a boundary they stand on with
     /// no bundle yet, which only a restart reaches. Then decide, from what the
     /// batch holds, whether replay may advance.
-    fn settle(&self, batch: &mut Batch, unchecked: &mut bool) -> Result<Step, Error> {
+    fn settle(
+        &self,
+        batch: &mut Batch,
+        unchecked: &mut bool,
+        failures: &Cell<u64>,
+    ) -> Result<Step, Error> {
         let workspace = self.open()?;
-        let result = self.reconcile(&workspace.snapshot(), batch, unchecked);
+        let result = self.reconcile(&workspace.snapshot(), batch, unchecked, failures);
         let capture = result.as_ref().ok().and_then(|r| r.capture.as_ref());
         let finish = close_after_capture(capture, workspace.finish().map_err(Error::in_replay));
         let reconciled = finish_both(result, finish)?;
@@ -1355,6 +1431,7 @@ impl<W: Workspace> Driver<'_, W> {
         source: &dyn SnapshotSource,
         batch: &mut Batch,
         unchecked: &mut bool,
+        failures: &Cell<u64>,
     ) -> Result<Reconciled, Error> {
         let cursor = source.committed_position().map_err(Error::Planning)?;
         let epoch = match &cursor {
@@ -1401,7 +1478,8 @@ impl<W: Workspace> Driver<'_, W> {
                 "capturing a boundary this process did not import: the index tail takes a \
                  whole-index traversal"
             );
-            reconciled.capture = Some(self.capture(batch, source, IndexTail::Traverse)?);
+            reconciled.capture =
+                Some(self.capture(batch, source, IndexTail::Traverse, failures)?);
         }
         Ok(reconciled)
     }
@@ -1430,6 +1508,7 @@ impl<W: Workspace> Driver<'_, W> {
         batch: &mut Batch,
         source: &dyn SnapshotSource,
         tail: IndexTail<'_>,
+        failures: &Cell<u64>,
     ) -> Result<Capture, Error> {
         let plan = self.plan(source)?;
         let begins = match batch.is_empty() {
@@ -1458,7 +1537,10 @@ impl<W: Workspace> Driver<'_, W> {
         let captured =
             source.prepare_boundary(batch.store(), &plan, &request, self.batching.observer);
         match captured {
-            Ok(bundle) => Ok(Capture::Bundle(Box::new(bundle))),
+            Ok(bundle) => {
+                self.capture_anchors(source, plan.sequence, failures);
+                Ok(Capture::Bundle(Box::new(bundle)))
+            }
             Err(error) if batch::out_of_space(&error) => {
                 warn!(%error, sequence = plan.sequence, "a capture ran out of room, and what it wrote goes");
                 Ok(Capture::OutOfSpace)
@@ -1495,16 +1577,21 @@ impl<W: Workspace> Driver<'_, W> {
         }
     }
 
-    fn publish_pending(&self, width: u64) -> Result<Step, Error> {
+    fn publish_pending(&self, width: u64, failures: &Cell<u64>) -> Result<Step, Error> {
         let workspace = self.open()?;
-        let result = self.plan_pending(&workspace.snapshot(), width);
+        let result = self.plan_pending(&workspace.snapshot(), width, failures);
         finish_both(result, workspace.finish().map_err(Error::in_replay))
     }
 
     /// Publish the boundary the stores stand on, unless the repository holds
     /// it, then remove the immutable files it consumed. The files of the epoch
     /// the stores stand in stay, for the next boundary's blocks snapshot.
-    fn plan_pending(&self, source: &dyn SnapshotSource, width: u64) -> Result<Step, Error> {
+    fn plan_pending(
+        &self,
+        source: &dyn SnapshotSource,
+        width: u64,
+        failures: &Cell<u64>,
+    ) -> Result<Step, Error> {
         let Some(cursor) = source.committed_position().map_err(Error::Planning)? else {
             return Ok(Step::Extend {
                 target: target_epoch(None),
@@ -1528,6 +1615,7 @@ impl<W: Workspace> Driver<'_, W> {
                 batch::refuse_beginning(&self.batching.storage_path, sequence)?;
             }
             let plan = self.name_blocks(plan)?;
+            self.capture_anchors(source, sequence, failures);
             self.publish.announce(&plan)?;
             stelae_driver::retry::transient(
                 "publishing the pending sequence",
@@ -1537,6 +1625,9 @@ impl<W: Workspace> Driver<'_, W> {
                     other => other.map(Ok),
                 },
             )??;
+            self.drain_anchors(failures);
+        } else {
+            self.drain_anchors(failures);
         }
         cleanup_below(&self.immutable_dir(), consumed)?;
         if self.until_epoch.is_some_and(|until| sequence >= until) {
@@ -1554,10 +1645,11 @@ impl<W: Workspace> Driver<'_, W> {
         prune: bool,
         width: u64,
         batch: Option<&mut Batch>,
+        failures: &Cell<u64>,
     ) -> Result<Advance, Error> {
         let workspace = self.open()?;
         let mut session = workspace.start(target).map_err(Error::in_replay)?;
-        let result = self.advance_session(&mut session, prune, width, batch);
+        let result = self.advance_session(&mut session, prune, width, batch, failures);
         let capture = match &result {
             Ok(Advance::Boundary { capture, .. }) => capture.as_ref(),
             _ => None,
@@ -1572,6 +1664,7 @@ impl<W: Workspace> Driver<'_, W> {
         prune: bool,
         width: u64,
         batch: Option<&mut Batch>,
+        failures: &Cell<u64>,
     ) -> Result<Advance, Error> {
         let immutable_dir = self.immutable_dir();
         if prune {
@@ -1588,7 +1681,7 @@ impl<W: Workspace> Driver<'_, W> {
                     Some(delta) => IndexTail::Delta(delta),
                     None => IndexTail::Traverse,
                 };
-                let capture = self.capture(batch, &session.snapshot(), tail)?;
+                let capture = self.capture(batch, &session.snapshot(), tail, failures)?;
                 Ok(Advance::Boundary {
                     cursor_slot,
                     capture: Some(capture),
@@ -1953,6 +2046,7 @@ mod tests {
                 genesis_vkey: String::new(),
             },
             limits: Limits::ONE,
+            anchors: Default::default(),
         };
         assert_eq!(options(Some("/spool")).spool(storage), Path::new("/spool"));
         assert_eq!(options(None).spool(storage), storage.path.join("scratch"));
@@ -1978,6 +2072,7 @@ mod tests {
                     genesis_vkey: String::new(),
                 },
                 limits: Limits::ONE,
+                anchors: Default::default(),
             }
             .tuning()
             .monolithic_max

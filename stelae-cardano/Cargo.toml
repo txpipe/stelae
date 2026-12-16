@@ -11,17 +11,18 @@ stelae = { path = "../stelae", version = "=0.9.1", features = ["oci"] }
 stelae-driver = { path = "../stelae-driver", version = "=0.9.1", features = ["oci"] }
 # `hardano`: the host exports each closed epoch from its immutable files.
 stelae-blocks = { path = "../stelae-blocks", version = "=0.9.1", features = ["hardano"] }
+stelae-anchors = { path = "../stelae-anchors", version = "=0.9.1" }
 
-# The Dolos commit whose profile exports the diff chain and names its blocks
-# snapshot (txpipe/dolos PR #1610 through PR #1625), under the `v2-beta.1`
-# store contract (PR #1646); see docs/publisher.md.
+# The Dolos commit carrying `active_anchors` (txpipe/dolos PR #1792), over the
+# diff chain and `v2-beta.1` store contract; see docs/publisher.md.
 # DOLOS_REVISION in src/lib.rs names the same commit.
-dolos = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db", default-features = false }
-dolos-cardano = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db" }
-dolos-core = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db" }
-dolos-mithril = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db" }
-dolos-snapshot = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db" }
+dolos = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675", default-features = false }
+dolos-cardano = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
+dolos-core = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
+dolos-mithril = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
+dolos-snapshot = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
 
+hex = "0.4.3"
 itertools = "0.14.0"
 pallas = { version = "1.5.2", features = ["hardano", "phase2", "unstable"] }
 serde = { version = "1.0.136", features = ["derive"] }
@@ -30,18 +31,18 @@ serde_json = "1.0.122"
 # digest list with the client and TLS stack `stelae`'s registry uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 sha2 = "0.10.9"
+tempfile = "3.20.0"
 thiserror = "2.0.12"
 tokio = { version = "1.47", features = ["rt", "rt-multi-thread", "signal"] }
 tokio-util = { version = "0.7.11", features = ["rt"] }
+toml = "0.8.13"
 tracing = "0.1.37"
 
 # The `testing` fixture's, which the publisher's binary tests build stores with.
-dolos-testing = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db", optional = true }
-tempfile = { version = "3.20.0", optional = true }
-toml = { version = "0.8.13", optional = true }
+dolos-testing = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675", optional = true }
 
 [features]
-testing = ["dep:dolos-testing", "dep:tempfile", "dep:toml"]
+testing = ["dep:dolos-testing"]
 
 [[example]]
 name = "loopback"
@@ -51,8 +52,8 @@ required-features = ["testing"]
 stelae-cardano = { path = ".", features = ["testing"] }
 # The re-encode test exports the same epoch from immutable files.
 stelae-blocks = { path = "../stelae-blocks", version = "=0.9.1", features = ["hardano"] }
-dolos-testing = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db" }
-dolos-fjall = { git = "https://github.com/txpipe/dolos", rev = "2425d4eb3188b3d9c63c64fe32516aa55caf47db" }
+dolos-testing = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
+dolos-fjall = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
 # The tests build fjall errors directly, so this must be the fork revision
 # dolos-fjall pins at the Dolos commit above, or two fjall crates would resolve.
 fjall = { git = "https://github.com/txpipe/fjall", rev = "ae794ad448d90214c3491df4c50f59f0fe15cf90" }
