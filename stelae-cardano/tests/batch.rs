@@ -6947,3 +6947,138 @@ fn dolos_publish_is_unaffected_by_injected_active_anchors_capture_failure() {
     assert!(dir.pull_sequence(&AnchorsProfile, 1).is_err());
     assert!(dir.pull_sequence(&AnchorsProfile, 2).is_ok());
 }
+
+#[test]
+fn anchors_held_backfill_refuses_capture_when_stores_are_past_the_cut() {
+    use stelae::{dir::SnapshotDir, SnapshotReader as _};
+    use stelae_anchors::{validate, AnchorsProfile};
+
+    let chain = Chain::spanning(8);
+    let expected_1 = expected_anchor_set_at(&chain, 1);
+    let expected_2 = expected_anchor_set_at(&chain, 2);
+    assert_ne!(expected_1, expected_2);
+
+    for window in [Limits::ONE, limits(2)] {
+        let rig = Rig::new(&chain);
+        let anchors_dir = rig.node.path().join("anchors-held-past-cut");
+        *rig.repository.anchors_dir.borrow_mut() = Some(anchors_dir.clone());
+
+        // Publish Dolos and anchors 1.
+        rig.calls.anchors_enabled.set(true);
+        let outcome = if window.is_one() {
+            rig.run(window, Some(1)).unwrap()
+        } else {
+            rig.drain(window, Some(1)).unwrap()
+        };
+        assert_eq!(outcome, Outcome::UntilEpoch { sequence: 1 });
+        assert_eq!(rig.calls.anchors_published.borrow().len(), 1);
+
+        // Publish Dolos 2 with anchors off: Dolos holds 2, anchors latest stays
+        // at 1, and captured/2.json is absent.
+        rig.calls.anchors_enabled.set(false);
+        let outcome = if window.is_one() {
+            rig.run(window, Some(2)).unwrap()
+        } else {
+            rig.drain(window, Some(2)).unwrap()
+        };
+        assert_eq!(outcome, Outcome::UntilEpoch { sequence: 2 });
+        assert!(!stelae_cardano::anchors::captured_path(&rig.node.config.storage.path, 2).exists());
+        let dir = SnapshotDir::open(&anchors_dir).unwrap();
+        assert!(dir.pull_sequence(&AnchorsProfile, 2).is_err());
+
+        // Advance the node stores one block past cut 2 into mid-epoch 2 so the
+        // cursor position (and Counted::active_anchors) differs from cut 2.
+        let cut_2_pos = {
+            let ws = ReplayWorkspace::open(&rig.node.config, chain.genesis.clone()).unwrap();
+            let pos = ws.snapshot().committed_position().unwrap().unwrap();
+            ws.finish().unwrap();
+            pos
+        };
+        let next_block = chain
+            .blocks
+            .iter()
+            .find(|raw| {
+                pallas::ledger::traverse::MultiEraBlock::decode(raw)
+                    .unwrap()
+                    .slot()
+                    > cut_2_pos.slot()
+            })
+            .cloned()
+            .expect("chain spans past cut 2");
+        {
+            let mut session =
+                BulkReplaySession::open(&rig.node.config, chain.genesis.clone(), None).unwrap();
+            assert!(!session
+                .import_blocks(vec![next_block])
+                .unwrap()
+                .is_boundary());
+            session.finish().unwrap();
+        }
+        {
+            let ws = ReplayWorkspace::open(&rig.node.config, chain.genesis.clone()).unwrap();
+            {
+                let snap = ws.snapshot();
+                let plan = snap.plan(u64::from(chain.genesis.network_magic())).unwrap();
+                assert_eq!(plan.sequence, 2);
+                assert!(matches!(
+                    snap.boundary(&plan),
+                    Err(dolos_snapshot::Error::NotABoundary { .. })
+                ));
+                let mid_pos = snap.committed_position().unwrap().unwrap();
+                assert_ne!(
+                    position_anchor_hash(Some(&mid_pos)),
+                    position_anchor_hash(Some(&cut_2_pos))
+                );
+            }
+            ws.finish().unwrap();
+        }
+
+        // Held-sequence recovery with anchors enabled must not capture or
+        // publish epoch-2 from mid-epoch stores.
+        rig.calls.anchors_enabled.set(true);
+        let outcome = if window.is_one() {
+            rig.run(window, Some(2)).unwrap()
+        } else {
+            rig.drain(window, Some(2)).unwrap()
+        };
+        assert_eq!(outcome, Outcome::UntilEpoch { sequence: 2 });
+        assert!(rig.calls.anchors_failed.borrow().is_empty());
+        assert_eq!(rig.calls.anchors_published.borrow().len(), 1);
+        assert!(!stelae_cardano::anchors::captured_path(&rig.node.config.storage.path, 2).exists());
+        assert!(dir.pull_sequence(&AnchorsProfile, 2).is_err());
+        let latest = dir.pull_latest(&AnchorsProfile).unwrap();
+        assert_eq!(latest.read_inscription().unwrap().sequence, 1);
+        assert!(validate(&latest, &expected_1).unwrap().is_valid());
+
+        // Continuing to epoch 3 still publishes Dolos 3 cleanly; anchors
+        // captures 3, refuses the gap after 1 without failing Dolos, and never
+        // writes captured/2.json or anchors epoch-2.
+        let outcome = if window.is_one() {
+            rig.run(window, Some(3)).unwrap()
+        } else {
+            rig.drain(window, Some(3)).unwrap()
+        };
+        assert_eq!(outcome, Outcome::UntilEpoch { sequence: 3 });
+        assert!(!stelae_cardano::anchors::captured_path(&rig.node.config.storage.path, 2).exists());
+        assert!(stelae_cardano::anchors::captured_path(&rig.node.config.storage.path, 3).exists());
+        assert!(dir.pull_sequence(&AnchorsProfile, 2).is_err());
+        assert!(dir.pull_sequence(&AnchorsProfile, 3).is_err());
+        assert_eq!(
+            dir.pull_latest(&AnchorsProfile)
+                .unwrap()
+                .read_inscription()
+                .unwrap()
+                .sequence,
+            1
+        );
+        assert!(
+            rig.calls
+                .anchors_failed
+                .borrow()
+                .iter()
+                .any(|(_, err)| err.contains("gap") || err.contains("follows")),
+            "{:?}",
+            rig.calls.anchors_failed.borrow()
+        );
+    }
+}
