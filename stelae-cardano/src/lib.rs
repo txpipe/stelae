@@ -5,6 +5,7 @@
 //! its legacy backfill driver. The protocol and generic lifecycle remain in
 //! `stelae` and `stelae-driver`, which have no Cardano dependency.
 
+pub mod anchors;
 pub mod backfill;
 pub mod batch;
 pub mod blocks;
@@ -27,10 +28,9 @@ pub use dolos_snapshot::{
 };
 
 /// The Dolos revision this publisher reads its configuration and stores with:
-/// the profile that exports the diff chain and names its blocks snapshot
-/// (txpipe/dolos PR #1610 through PR #1625), under the `v2-beta.1` store
-/// contract (PR #1646).
-pub const DOLOS_REVISION: &str = "2425d4eb3188b3d9c63c64fe32516aa55caf47db";
+/// carrying `active_anchors` (txpipe/dolos PR #1792), over the diff chain and
+/// `v2-beta.1` store contract.
+pub const DOLOS_REVISION: &str = "5d3f8974abd9ca9d454e3855ed287ab431434675";
 
 #[cfg(test)]
 mod dependency_identity {
@@ -67,6 +67,7 @@ mod dependency_identity {
     #[test]
     fn dolos_profile_implements_the_workspace_driver_trait() {
         accepts_host_profile::<dolos_snapshot::DolosProfile>();
+        accepts_host_profile::<stelae_anchors::AnchorsProfile>();
     }
 
     #[test]

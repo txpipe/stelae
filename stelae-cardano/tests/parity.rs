@@ -167,6 +167,7 @@ fn publish(
             genesis_vkey: known_genesis_vkey(),
         },
         limits,
+        anchors: Default::default(),
     };
     let traversals = Arc::new(Traversals::default());
     let outcome = tracing::subscriber::with_default(traversals.clone(), || {
@@ -175,6 +176,7 @@ fn publish(
             &chain.genesis,
             &options,
             CancellationToken::new(),
+            &(),
             &Observer::silent(),
         )
     })

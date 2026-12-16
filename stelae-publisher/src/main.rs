@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     io::Write as _,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ use stelae::{
     Digest,
 };
 use stelae_cardano::{
-    backfill,
+    anchors, backfill,
     batch::Limits,
     config, freshness, initialize,
     publisher::{self, Destination, PublishOutcome},
@@ -397,7 +398,12 @@ impl BackfillArgs {
     }
 
     /// Every backfill input, resolved before a store opens.
-    fn options(&self, config: &RootConfig, auth: ResolveAuth) -> miette::Result<backfill::Options> {
+    fn options(
+        &self,
+        config: &RootConfig,
+        anchors: &config::AnchorsConfig,
+        auth: ResolveAuth,
+    ) -> miette::Result<backfill::Options> {
         if self.window == 0 {
             return Err(miette::miette!("--window must be at least 1"));
         }
@@ -430,6 +436,7 @@ impl BackfillArgs {
             skip_validation: self.skip_validation,
             mithril,
             limits: self.limits()?,
+            anchors: anchors.clone(),
         })
     }
 }
@@ -457,9 +464,10 @@ impl RunArgs {
     fn options(
         &self,
         config: &RootConfig,
+        anchors: &config::AnchorsConfig,
         auth: ResolveAuth,
     ) -> miette::Result<(initialize::Options, backfill::Options)> {
-        let backfill = self.backfill.options(config, auth)?;
+        let backfill = self.backfill.options(config, anchors, auth)?;
         let initialize = InitializeArgs {
             source: self
                 .restore_source
@@ -662,14 +670,35 @@ fn run_initialize(
     Ok(())
 }
 
+#[derive(Default)]
+struct AnchorsTracker(RefCell<anchors::RunSummary>);
+
+impl backfill::Replay for AnchorsTracker {
+    fn anchors_published(&self, report: &anchors::SequenceReport) {
+        self.0.borrow_mut().record_published(*report);
+    }
+
+    fn anchors_failed(&self, _failures: u64, error: &str) {
+        self.0.borrow_mut().record_failure(error);
+    }
+}
+
 fn run_backfill(
     config: &RootConfig,
     genesis: &Genesis,
     options: &backfill::Options,
     observer: &Observer,
 ) -> miette::Result<()> {
-    match backfill::run(config, genesis, options, spawn_exit_watcher()?, observer)
-        .into_diagnostic()?
+    let tracker = AnchorsTracker::default();
+    match backfill::run(
+        config,
+        genesis,
+        options,
+        spawn_exit_watcher()?,
+        &tracker,
+        observer,
+    )
+    .into_diagnostic()?
     {
         backfill::Outcome::UntilEpoch { sequence } => println!("sequence {sequence} published"),
         backfill::Outcome::UpToDate => println!("repository is up to date with Mithril"),
@@ -679,11 +708,15 @@ fn run_backfill(
             frontiers.prepared, frontiers.staged, frontiers.published,
         ),
     }
+    if options.anchors.enabled {
+        println!("{}", tracker.0.into_inner().summary_line());
+    }
     Ok(())
 }
 
 fn run_publish(
     config: &RootConfig,
+    anchors: &config::AnchorsConfig,
     genesis: &Genesis,
     args: &PublishArgs,
     auth: ResolveAuth,
@@ -711,8 +744,9 @@ fn run_publish(
         },
         _ => unreachable!("clap enforces exactly one destination"),
     };
-    let (report, outcome) = publisher::publish_once(
+    let (report, outcome, anchors_summary) = publisher::publish_once_with(
         config,
+        anchors,
         genesis,
         selection,
         destination,
@@ -746,6 +780,9 @@ fn run_publish(
                 transfer.bytes_uploaded, transfer.bytes_skipped, transfer.bytes_reused
             )
         }
+    }
+    if let Some(summary) = anchors_summary {
+        println!("{}", summary.summary_line());
     }
     Ok(())
 }
@@ -1466,9 +1503,11 @@ fn main() -> ExitCode {
 }
 
 fn execute(cli: Cli, env: Env) -> miette::Result<()> {
-    let config = config::load(cli.config.as_deref())
+    let loaded = config::load_publisher(cli.config.as_deref())
         .into_diagnostic()
         .context("parsing configuration")?;
+    let config = loaded.dolos;
+    let anchors = loaded.anchors;
     let auth = || cli.credentials.auth_from(env);
     let read_auth = |repository: &Repository| {
         let official = snapshot::official_reader(&config, repository);
@@ -1491,13 +1530,13 @@ fn execute(cli: Cli, env: Env) -> miette::Result<()> {
         Command::Initialize(args) => {
             run_initialize(&config, &genesis, &args.options(&auth)?, &observer)
         }
-        Command::Publish(args) => run_publish(&config, &genesis, &args, &auth, &observer),
+        Command::Publish(args) => run_publish(&config, &anchors, &genesis, &args, &auth, &observer),
         Command::Backfill(args) => {
-            let options = args.options(&config, &auth)?;
+            let options = args.options(&config, &anchors, &auth)?;
             run_backfill(&config, &genesis, &options, &observer)
         }
         Command::Run(args) => {
-            let (initialize, backfill) = args.options(&config, &auth)?;
+            let (initialize, backfill) = args.options(&config, &anchors, &auth)?;
             run_initialize(&config, &genesis, &initialize, &observer)?;
             run_backfill(&config, &genesis, &backfill, &observer)
         }
@@ -1771,7 +1810,11 @@ mod tests {
         let Command::Backfill(args) = cli.command else {
             panic!("parsed another command");
         };
-        let options = args.options(&config, &|| Ok(Auth::Anonymous)).unwrap();
+        let options = args
+            .options(&config, &config::AnchorsConfig::default(), &|| {
+                Ok(Auth::Anonymous)
+            })
+            .unwrap();
         assert_eq!(options.limits, args.limits().unwrap());
         assert_eq!(options.limits.max_epochs.get(), 4);
     }
@@ -1790,7 +1833,11 @@ mod tests {
             let args: Vec<&str> = command.iter().chain(flag).copied().collect();
             match parse(&args).unwrap().command {
                 Command::Run(args) => {
-                    let (_, backfill) = args.options(&config, &|| Ok(Auth::Anonymous)).unwrap();
+                    let (_, backfill) = args
+                        .options(&config, &config::AnchorsConfig::default(), &|| {
+                            Ok(Auth::Anonymous)
+                        })
+                        .unwrap();
                     backfill.monolithic_max
                 }
                 Command::Rebuild(RebuildArgs {
@@ -1863,7 +1910,9 @@ mod tests {
             let Command::Run(args) = parse(&args).unwrap().command else {
                 panic!("parsed another command");
             };
-            let (initialize, backfill) = args.options(&config, &auth).unwrap();
+            let (initialize, backfill) = args
+                .options(&config, &config::AnchorsConfig::default(), &auth)
+                .unwrap();
             let given = |flag: &str| restore.contains(&flag);
             let RestoreSource::Repo(source) = &initialize.source else {
                 panic!("{restore:?} restores from a directory");

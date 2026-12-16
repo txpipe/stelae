@@ -275,6 +275,7 @@ fn relocated_backfill_publishes_a_pending_boundary_before_any_advance() {
                 room: &|_, _| true,
                 observer: &observer,
             },
+            anchors: Default::default(),
         };
         match driver.run() {
             Err(backfill::Error::Blocks(blocks::Error::Differs { sequence: 1, .. }))
@@ -383,6 +384,7 @@ fn a_rolling_history_is_refused_before_backfill_creates_anything() {
             genesis_vkey: String::new(),
         },
         limits: batch::Limits::ONE,
+        anchors: Default::default(),
     };
 
     let error = backfill::run(
@@ -390,6 +392,7 @@ fn a_rolling_history_is_refused_before_backfill_creates_anything() {
         &genesis,
         &options,
         tokio_util::sync::CancellationToken::new(),
+        &(),
         &Observer::silent(),
     )
     .unwrap_err()
@@ -447,12 +450,14 @@ fn a_backfill_refuses_stores_whose_state_passed_the_archive() {
             genesis_vkey: String::new(),
         },
         limits: batch::Limits::ONE,
+        anchors: Default::default(),
     };
     let error = backfill::run(
         &node.config,
         &genesis,
         &options,
         tokio_util::sync::CancellationToken::new(),
+        &(),
         &Observer::silent(),
     )
     .unwrap_err();
@@ -495,12 +500,14 @@ fn a_backfill_spools_under_the_scratch_directory_it_is_given() {
             genesis_vkey: String::new(),
         },
         limits: batch::Limits::ONE,
+        anchors: Default::default(),
     };
     let outcome = backfill::run(
         &node.config,
         &chain.genesis,
         &options,
         tokio_util::sync::CancellationToken::new(),
+        &(),
         &Observer::silent(),
     );
 
@@ -541,6 +548,7 @@ fn batched_options() -> backfill::Options {
             scratch: u64::MAX,
             reserve_per_epoch: 0,
         },
+        anchors: Default::default(),
     }
 }
 
@@ -556,8 +564,15 @@ fn a_batch_above_one_runs_through_the_host() {
 
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
-    let error =
-        backfill::run(&config, &genesis, &options, cancel, &Observer::silent()).unwrap_err();
+    let error = backfill::run(
+        &config,
+        &genesis,
+        &options,
+        cancel,
+        &(),
+        &Observer::silent(),
+    )
+    .unwrap_err();
     assert!(matches!(error, backfill::Error::Interrupted), "{error}");
     assert!(config.storage.path.exists());
     // A batch opens before the first check of the cancellation, and a batch of
@@ -581,6 +596,7 @@ fn an_aggregator_that_doesnt_answer_fails_a_batched_run_as_the_source() {
         &genesis,
         &batched_options(),
         tokio_util::sync::CancellationToken::new(),
+        &(),
         &Observer::silent(),
     )
     .unwrap_err();
@@ -750,5 +766,2005 @@ fn refusal(found: Result<Digest, backfill::Error>) -> BlocksRefusal {
     match found {
         Err(backfill::Error::Blocks(blocks::Error::Refused(refusal))) => refusal,
         other => panic!("not refused: {other:?}"),
+    }
+}
+
+#[test]
+fn anchors_publishes_two_consecutive_boundaries_on_directory() {
+    let node = Node::new();
+    let (genesis, first) = node.replay_to_the_first_boundary();
+    let root = node.path().join("root");
+    let enabled = stelae_cardano::config::AnchorsConfig { enabled: true };
+
+    // Default config leaves anchors off.
+    let disabled_root = node.path().join("disabled-root");
+    publish_once(
+        &node.config,
+        &genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: disabled_root.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(!disabled_root.join("anchors").exists());
+
+    // Boundary 1 with anchors enabled.
+    let expected_1 = {
+        let ws = ReplayWorkspace::open(&node.config, genesis.clone()).unwrap();
+        let active = ws.snapshot().active_anchors(1).unwrap();
+        ws.finish().unwrap();
+        stelae_cardano::anchors::CapturedSet::from_active(genesis.network_magic(), 1, active)
+            .expected()
+    };
+    stelae_cardano::publisher::publish_once_with(
+        &node.config,
+        &enabled,
+        &genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: root.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+
+    // Replay to boundary 2 and publish again.
+    node.replay_to_the_second_boundary(&genesis, &first);
+    let expected_2 = {
+        let ws = ReplayWorkspace::open(&node.config, genesis.clone()).unwrap();
+        let active = ws.snapshot().active_anchors(2).unwrap();
+        ws.finish().unwrap();
+        stelae_cardano::anchors::CapturedSet::from_active(genesis.network_magic(), 2, active)
+            .expected()
+    };
+    stelae_cardano::publisher::publish_once_with(
+        &node.config,
+        &enabled,
+        &genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: root.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+
+    let dir = SnapshotDir::open(root.join("anchors")).unwrap();
+    let snap_1 = dir
+        .pull_sequence(&stelae_anchors::AnchorsProfile, 1)
+        .unwrap();
+    let snap_2 = dir
+        .pull_sequence(&stelae_anchors::AnchorsProfile, 2)
+        .unwrap();
+    let latest = dir.pull_latest(&stelae_anchors::AnchorsProfile).unwrap();
+
+    let report_1 = stelae_anchors::validate(&snap_1, &expected_1).unwrap();
+    assert!(report_1.is_valid(), "{report_1:?}");
+    let report_2 = stelae_anchors::validate(&snap_2, &expected_2).unwrap();
+    assert!(report_2.is_valid(), "{report_2:?}");
+
+    let ins_1 = snap_1.read_inscription().unwrap();
+    let ins_2 = snap_2.read_inscription().unwrap();
+    assert_eq!(ins_1.previous, None);
+    assert_eq!(
+        ins_2.previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: ins_1.digest().unwrap(),
+        })
+    );
+    assert_eq!(latest.read_inscription().unwrap().sequence, 2);
+    assert!(
+        stelae_cardano::anchors::list_captured_sets(&stelae_cardano::anchors::captured_dir(
+            &node.config.storage.path
+        ))
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn anchors_carries_bodies_forward_and_drops_departed_entities() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Bodies, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, no_extra_bodies, publish_pending, write_captured_set, Action, AnchorsRepo,
+        CapturedSet,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let repo_dir = tmp.path().join("anchors");
+    let repo = AnchorsRepo::open_directory(&repo_dir).unwrap();
+
+    let body_a = br#"{"name":"pool-a"}"#.to_vec();
+    let hash_a = body_hash(&body_a);
+    let body_b = br#"{"name":"pool-b"}"#.to_vec();
+    let hash_b = body_hash(&body_b);
+    let body_drep = br#"{"name":"drep-1"}"#.to_vec();
+    let hash_drep = body_hash(&body_drep);
+    let hash_c = body_hash(b"missing-pool-c");
+
+    let set_1 = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([
+            (hash_a, BTreeSet::from(["https://a.invalid".to_owned()])),
+            (hash_b, BTreeSet::from(["https://b.invalid".to_owned()])),
+        ]),
+        dreps: BTreeMap::from([(hash_drep, BTreeSet::from(["https://d.invalid".to_owned()]))]),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+
+    let report_1 = publish_pending(&repo, &work, &mut |_, _| {
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, hash_a, body_a.clone());
+        bodies.insert(Kind::Pool, hash_b, body_b.clone());
+        bodies.insert(Kind::Drep, hash_drep, body_drep.clone());
+        Ok(bodies)
+    })
+    .unwrap();
+    assert_eq!(report_1.sequences.len(), 1);
+    assert_eq!(report_1.sequences[0].action, Action::Published);
+    assert_eq!(report_1.sequences[0].pools.expected, 2);
+    assert_eq!(report_1.sequences[0].pools.present, 2);
+    assert_eq!(report_1.sequences[0].pools.carried_over, 0);
+    assert_eq!(report_1.sequences[0].dreps.present, 1);
+
+    // Sequence 2: pool B leaves the set, pool C joins (no body), drep stays.
+    let set_2 = CapturedSet {
+        network_magic: 2,
+        sequence: 2,
+        pools: BTreeMap::from([
+            (hash_a, BTreeSet::from(["https://a.invalid".to_owned()])),
+            (hash_c, BTreeSet::from(["https://c.invalid".to_owned()])),
+        ]),
+        dreps: BTreeMap::from([(hash_drep, BTreeSet::from(["https://d.invalid".to_owned()]))]),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+
+    let report_2 = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap();
+    assert_eq!(report_2.sequences.len(), 1);
+    let seq_2 = report_2.sequences[0];
+    assert_eq!(seq_2.pools.expected, 2);
+    assert_eq!(seq_2.pools.present, 1);
+    assert_eq!(seq_2.pools.carried_over, 1);
+    assert_eq!(seq_2.dreps.expected, 1);
+    assert_eq!(seq_2.dreps.present, 1);
+    assert_eq!(seq_2.dreps.carried_over, 1);
+
+    let dir = SnapshotDir::open(&repo_dir).unwrap();
+    let snap_2 = dir.pull_sequence(&AnchorsProfile, 2).unwrap();
+    let validation = validate(&snap_2, &set_2.expected()).unwrap();
+    assert!(validation.is_valid(), "{validation:?}");
+
+    let held = bodies_of(&snap_2).unwrap();
+    assert_eq!(held.get(Kind::Pool, &hash_a), Some(body_a.as_slice()));
+    assert_eq!(held.get(Kind::Pool, &hash_b), None);
+    assert_eq!(held.get(Kind::Pool, &hash_c), None);
+    assert_eq!(held.get(Kind::Drep, &hash_drep), Some(body_drep.as_slice()));
+}
+
+#[test]
+fn anchors_accepts_held_valid_tag_and_refuses_invalid_or_gapped_sets() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use stelae_anchors::{body_hash, seal, Bodies, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, no_extra_bodies, publish_pending, write_captured_set, Action, AnchorsRepo,
+        CapturedSet, Error as AnchorsError,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let repo_dir = tmp.path().join("anchors");
+    let dir = SnapshotDir::create(&repo_dir).unwrap();
+
+    let body_a = b"pool-a-body".to_vec();
+    let hash_a = body_hash(&body_a);
+    let hash_b = body_hash(b"pool-b-body");
+    let set_1 = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([(hash_a, BTreeSet::new()), (hash_b, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    // Seed a valid epoch-1 carrying body_a (different digest than an empty-body
+    // seal).
+    let mut bodies = Bodies::default();
+    bodies.insert(Kind::Pool, hash_a, body_a);
+    seal(&dir, 2, 1, None, &set_1.expected(), &bodies).unwrap();
+
+    // Accepting a held valid tag succeeds even though sealing now would carry no
+    // bodies.
+    let repo = AnchorsRepo::open_directory(&repo_dir).unwrap();
+    write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+    let report = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap();
+    assert_eq!(
+        report.sequences[0].action,
+        Action::AcceptedHeld {
+            latest_moved: false
+        }
+    );
+    assert!(!captured_path(&work, 1).exists());
+
+    // A held tag that does not validate against the captured set is refused, naming
+    // it.
+    let wrong_set = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([(hash_b, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 1), &wrong_set).unwrap();
+    let err = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap_err();
+    assert!(
+        matches!(err, AnchorsError::InvalidHeld { sequence: 1, .. }),
+        "{err}"
+    );
+    assert!(captured_path(&work, 1).exists());
+    std::fs::remove_file(captured_path(&work, 1)).unwrap();
+
+    // A captured set that does not follow repository latest (latest is 1, captured
+    // is 3) refuses by name and publishes nothing.
+    let set_3 = CapturedSet {
+        network_magic: 2,
+        sequence: 3,
+        pools: BTreeMap::new(),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 3), &set_3).unwrap();
+    let gap = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap_err();
+    let msg = gap.to_string();
+    assert!(
+        matches!(
+            gap,
+            AnchorsError::Gap {
+                latest: 1,
+                sequence: 3,
+                distance: 1,
+                ..
+            }
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("1") && msg.contains("3"), "{msg}");
+    assert!(captured_path(&work, 3).exists());
+    assert!(dir
+        .pull_sequence(&stelae_anchors::AnchorsProfile, 3)
+        .is_err());
+}
+
+#[test]
+fn anchors_interrupted_between_tip_and_sequence_finishes_first_inscription() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Bodies, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, publish_pending, write_captured_set, Action, AnchorsRepo, CapturedSet,
+        Error as AnchorsError,
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let scratch = tmp.path().join("scratch");
+    let registry_dir = tmp.path().join("registry");
+    let loopback = Loopback::serve(&registry_dir).unwrap();
+    let root: Repository = loopback.repository("cardano/test").parse().unwrap();
+
+    let body_a = b"pool-a-v1".to_vec();
+    let hash_a = body_hash(&body_a);
+    let body_b = b"pool-b-v1".to_vec();
+    let hash_b = body_hash(&body_b);
+
+    let set_1 = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([
+            (hash_a, BTreeSet::from(["https://a.invalid".to_owned()])),
+            (hash_b, BTreeSet::from(["https://b.invalid".to_owned()])),
+        ]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+
+    // Stop after `epoch-1.tip` is written, before `epoch-1` lands.
+    loopback.rule(|seen| {
+        if seen.method == "PUT" && seen.path.ends_with("/anchors/manifests/epoch-1") {
+            Verdict::Refuse(400)
+        } else {
+            Verdict::Proceed
+        }
+    });
+
+    let repo = AnchorsRepo::open_registry(
+        &root,
+        true,
+        Auth::Anonymous,
+        scratch.clone(),
+        Default::default(),
+        &Observer::silent(),
+    )
+    .unwrap();
+    let interrupted = publish_pending(&repo, &work, &mut |_, _| {
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, hash_a, body_a.clone());
+        Ok(bodies)
+    });
+    assert!(interrupted.is_err());
+    let tip_bytes = loopback
+        .manifest("cardano/test/anchors", "epoch-1.tip")
+        .expect("epoch-1.tip was written");
+    assert!(loopback
+        .manifest("cardano/test/anchors", "epoch-1")
+        .is_none());
+    assert!(loopback
+        .manifest("cardano/test/anchors", "latest")
+        .is_none());
+    let tip_manifest: stelae::manifest::Manifest = serde_json::from_slice(&tip_bytes).unwrap();
+    let first_identity: Digest = tip_manifest.config.digest.parse().unwrap();
+
+    // Resume with one more body (body_b) and a second captured boundary.
+    loopback.release();
+    let set_2 = CapturedSet {
+        sequence: 2,
+        ..set_1.clone()
+    };
+    write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+
+    let repo = AnchorsRepo::open_registry(
+        &root,
+        true,
+        Auth::Anonymous,
+        scratch.clone(),
+        Default::default(),
+        &Observer::silent(),
+    )
+    .unwrap();
+    let resumed = publish_pending(&repo, &work, &mut |_, _| {
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, hash_a, body_a.clone());
+        bodies.insert(Kind::Pool, hash_b, body_b.clone());
+        Ok(bodies)
+    })
+    .unwrap();
+    assert_eq!(resumed.sequences.len(), 2);
+    assert_eq!(resumed.sequences[0].sequence, 1);
+    assert_eq!(resumed.sequences[0].action, Action::FinishedTip);
+    assert_eq!(resumed.sequences[0].pools.present, 1);
+    assert_eq!(resumed.sequences[1].sequence, 2);
+    assert_eq!(resumed.sequences[1].action, Action::Published);
+    assert_eq!(resumed.sequences[1].pools.carried_over, 1);
+    assert_eq!(resumed.sequences[1].pools.present, 2);
+
+    let read = open_repository(&loopback.repository("cardano/test/anchors"), &scratch);
+    let snap_1 = read.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let ins_1 = snap_1.read_inscription().unwrap();
+    assert_eq!(ins_1.digest().unwrap(), first_identity);
+    assert!(validate(&snap_1, &set_1.expected()).unwrap().is_valid());
+    let bodies_1 = bodies_of(&snap_1).unwrap();
+    assert_eq!(bodies_1.get(Kind::Pool, &hash_a), Some(body_a.as_slice()));
+    assert_eq!(bodies_1.get(Kind::Pool, &hash_b), None);
+
+    let snap_2 = read.pull_sequence(&AnchorsProfile, 2).unwrap();
+    let ins_2 = snap_2.read_inscription().unwrap();
+    assert_eq!(
+        ins_2.previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: first_identity,
+        })
+    );
+    assert!(validate(&snap_2, &set_2.expected()).unwrap().is_valid());
+    let bodies_2 = bodies_of(&snap_2).unwrap();
+    assert_eq!(bodies_2.get(Kind::Pool, &hash_a), Some(body_a.as_slice()));
+    assert_eq!(bodies_2.get(Kind::Pool, &hash_b), Some(body_b.as_slice()));
+
+    // An invalid `.tip` manifest is refused, naming it, without writing epoch-3.
+    let bad_set_3 = CapturedSet {
+        network_magic: 2,
+        sequence: 3,
+        pools: BTreeMap::new(),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 3), &bad_set_3).unwrap();
+    read.put_manifest("epoch-3.tip", b"{not json".to_vec())
+        .unwrap();
+    let bad =
+        publish_pending(&repo, &work, &mut stelae_cardano::anchors::no_extra_bodies).unwrap_err();
+    assert!(
+        matches!(bad, AnchorsError::InvalidTip { sequence: 3, .. }),
+        "{bad}"
+    );
+    assert!(loopback
+        .manifest("cardano/test/anchors", "epoch-3")
+        .is_none());
+}
+
+#[test]
+fn anchors_interrupted_between_sequence_and_latest_only_moves_latest() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use stelae_anchors::{body_hash, validate, AnchorsProfile, Bodies, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, no_extra_bodies, publish_pending, write_captured_set, Action, AnchorsRepo,
+        CapturedSet,
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let scratch = tmp.path().join("scratch");
+    let registry_dir = tmp.path().join("registry");
+    let loopback = Loopback::serve(&registry_dir).unwrap();
+    let root: Repository = loopback.repository("cardano/test").parse().unwrap();
+
+    let body_a = b"pool-a-body".to_vec();
+    let hash_a = body_hash(&body_a);
+    let set_1 = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([(hash_a, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+    let repo = AnchorsRepo::open_registry(
+        &root,
+        true,
+        Auth::Anonymous,
+        scratch.clone(),
+        Default::default(),
+        &Observer::silent(),
+    )
+    .unwrap();
+    publish_pending(&repo, &work, &mut |_, _| {
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, hash_a, body_a.clone());
+        Ok(bodies)
+    })
+    .unwrap();
+
+    // Stop between `epoch-2` and `latest`.
+    let set_2 = CapturedSet {
+        sequence: 2,
+        ..set_1.clone()
+    };
+    write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+    loopback.rule(|seen| {
+        if seen.method == "PUT" && seen.path.ends_with("/anchors/manifests/latest") {
+            Verdict::Refuse(400)
+        } else {
+            Verdict::Proceed
+        }
+    });
+    assert!(publish_pending(&repo, &work, &mut no_extra_bodies).is_err());
+    let held_2 = loopback
+        .manifest("cardano/test/anchors", "epoch-2")
+        .expect("epoch-2 was written");
+    assert_eq!(
+        loopback.manifest("cardano/test/anchors", "latest"),
+        loopback.manifest("cardano/test/anchors", "epoch-1")
+    );
+    let uploads_before = loopback.accounting("cardano/test/anchors").uploads;
+
+    // Resume: validates held epoch-2 and only moves latest, uploading nothing new.
+    loopback.release();
+    let repo = AnchorsRepo::open_registry(
+        &root,
+        true,
+        Auth::Anonymous,
+        scratch.clone(),
+        Default::default(),
+        &Observer::silent(),
+    )
+    .unwrap();
+    let report = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap();
+    assert_eq!(
+        report.sequences[0].action,
+        Action::AcceptedHeld { latest_moved: true }
+    );
+    assert_eq!(
+        loopback
+            .manifest("cardano/test/anchors", "latest")
+            .as_deref(),
+        Some(held_2.as_slice())
+    );
+    assert_eq!(
+        loopback.accounting("cardano/test/anchors").uploads,
+        uploads_before
+    );
+    assert!(!captured_path(&work, 2).exists());
+
+    let read = open_repository(&loopback.repository("cardano/test/anchors"), &scratch);
+    let latest = read.pull_latest(&AnchorsProfile).unwrap();
+    assert!(validate(&latest, &set_2.expected()).unwrap().is_valid());
+}
+
+#[test]
+fn backfill_with_anchors_enabled_publishes_to_registry_over_two_boundaries() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let chain = Chain::shelley(2 * Chain::blocks_per_epoch() + 1, |_| {});
+    let node = chain.node();
+    let download = chain.write_immutable(&node);
+    let registry = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(registry.path()).unwrap();
+
+    let options = backfill::Options {
+        direct_s3: None,
+        repository: loopback.repository("cardano/test").parse().unwrap(),
+        auth: Auth::Anonymous,
+        insecure: true,
+        scratch_dir: None,
+        concurrency: None,
+        monolithic_max: None,
+        download_dir: Some(download),
+        window: 1,
+        until_epoch: Some(2),
+        skip_validation: true,
+        mithril: MithrilSource {
+            aggregator: "http://unused.invalid".to_owned(),
+            genesis_vkey: String::new(),
+        },
+        limits: batch::Limits::ONE,
+        anchors: stelae_cardano::config::AnchorsConfig { enabled: true },
+    };
+    #[derive(Default)]
+    struct Seen {
+        published: std::cell::RefCell<Vec<stelae_cardano::anchors::SequenceReport>>,
+        failed: std::cell::RefCell<Vec<(u64, String)>>,
+    }
+    impl backfill::Replay for Seen {
+        fn anchors_published(&self, report: &stelae_cardano::anchors::SequenceReport) {
+            self.published.borrow_mut().push(*report);
+        }
+        fn anchors_failed(&self, failures: u64, error: &str) {
+            self.failed.borrow_mut().push((failures, error.to_owned()));
+        }
+    }
+
+    let seen = Seen::default();
+    let outcome = backfill::run(
+        &node.config,
+        &chain.genesis,
+        &options,
+        tokio_util::sync::CancellationToken::new(),
+        &seen,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert_eq!(outcome, backfill::Outcome::UntilEpoch { sequence: 2 });
+    let published_seqs: Vec<u64> = seen.published.borrow().iter().map(|r| r.sequence).collect();
+    assert_eq!(published_seqs, vec![1, 2]);
+    assert!(seen.failed.borrow().is_empty());
+
+    let scratch = tempfile::tempdir().unwrap();
+    let read = open_repository(&loopback.repository("cardano/test/anchors"), scratch.path());
+    let snap_1 = read
+        .pull_sequence(&stelae_anchors::AnchorsProfile, 1)
+        .unwrap();
+    let snap_2 = read
+        .pull_sequence(&stelae_anchors::AnchorsProfile, 2)
+        .unwrap();
+    assert!(
+        stelae_anchors::validate(&snap_1, &stelae_anchors::Expected::default())
+            .unwrap()
+            .is_valid()
+    );
+    assert!(
+        stelae_anchors::validate(&snap_2, &stelae_anchors::Expected::default())
+            .unwrap()
+            .is_valid()
+    );
+}
+
+#[test]
+fn anchors_captures_onchain_pool_anchor_from_dolos_state() {
+    use pallas::{
+        crypto::hash::{Hash, Hasher},
+        ledger::{
+            addresses::Address,
+            primitives::{conway::Certificate, PoolMetadata, RationalNumber, Set, StakeCredential},
+        },
+    };
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+    use stelae_cardano::{anchors, config::AnchorsConfig, publisher::publish_once_with};
+
+    let anchor_hash = [0x42u8; 32];
+    let anchor_url = "https://pool.example/meta.json".to_owned();
+    let per_epoch = Chain::blocks_per_epoch();
+    let chain = Chain::shelley(per_epoch + 1, |config| {
+        let operator: Hash<28> = Hasher::<224>::hash(&[0x10u8, 0x11]);
+        let address = Address::from_bech32(&config.address).unwrap();
+        let (credential, _) =
+            dolos_cardano::pallas_extras::address_as_stake_cred(&address).unwrap();
+        let StakeCredential::AddrKeyhash(owner) = credential else {
+            panic!("synthetic address uses a key credential");
+        };
+        let mut reward_account = vec![0xe0];
+        reward_account.extend_from_slice(owner.as_ref());
+        let mut certs = vec![Vec::new(); per_epoch + 1];
+        certs[0] = vec![vec![
+            Certificate::StakeRegistration(StakeCredential::AddrKeyhash(owner)),
+            Certificate::PoolRegistration {
+                operator,
+                vrf_keyhash: Hash::new([8; 32]),
+                pledge: 0,
+                cost: 0,
+                margin: RationalNumber {
+                    numerator: 0,
+                    denominator: 1,
+                },
+                reward_account: reward_account.into(),
+                pool_owners: Set::from(vec![owner]),
+                relays: Vec::new(),
+                pool_metadata: Some(PoolMetadata {
+                    url: anchor_url.clone(),
+                    hash: anchor_hash.to_vec().into(),
+                }),
+            },
+        ]];
+        config.extra_certs_by_block = certs;
+    });
+
+    let node = chain.node();
+    let mut session =
+        dolos::engine::BulkReplaySession::open(&node.config, chain.genesis.clone(), None).unwrap();
+    session.import_blocks(chain.blocks.clone()).unwrap();
+    session.finish().unwrap();
+
+    // Direct capture reads the on-chain pool anchor via
+    // SnapshotSource::active_anchors.
+    let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
+    let captured = anchors::capture(
+        &ws.snapshot(),
+        &node.config.storage.path,
+        chain.genesis.network_magic(),
+        1,
+    )
+    .unwrap();
+    ws.finish().unwrap();
+    assert!(captured.pools.contains_key(&anchor_hash), "{captured:?}");
+    assert!(captured.pools[&anchor_hash].contains(&anchor_url));
+
+    // Publishing with anchors enabled produces an epoch-1 snapshot expecting that
+    // pool anchor.
+    let root = node.path().join("root");
+    publish_once_with(
+        &node.config,
+        &AnchorsConfig { enabled: true },
+        &chain.genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: root.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+
+    let dir = SnapshotDir::open(root.join(anchors::ANCHORS_REPOSITORY)).unwrap();
+    let snap = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let mut expected = Expected::default();
+    expected.pools.insert(anchor_hash);
+    let report = validate(&snap, &expected).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    assert_eq!(report.coverage.pools.expected, 1);
+    assert_eq!(report.coverage.pools.present, 0);
+}
+
+#[test]
+fn anchors_carries_bodies_forward_inside_one_drain() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Bodies, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, publish_pending, write_captured_set, Action, AnchorsRepo, CapturedSet,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let repo_dir = tmp.path().join("anchors");
+    let repo = AnchorsRepo::open_directory(&repo_dir).unwrap();
+
+    let body_a = br#"{"name":"pool-a"}"#.to_vec();
+    let hash_a = body_hash(&body_a);
+    let body_b = br#"{"name":"pool-b"}"#.to_vec();
+    let hash_b = body_hash(&body_b);
+    let body_drep = br#"{"name":"drep-1"}"#.to_vec();
+    let hash_drep = body_hash(&body_drep);
+    let hash_c = body_hash(b"missing-pool-c");
+
+    let set_1 = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([
+            (hash_a, BTreeSet::from(["https://a.invalid".to_owned()])),
+            (hash_b, BTreeSet::from(["https://b.invalid".to_owned()])),
+        ]),
+        dreps: BTreeMap::from([(hash_drep, BTreeSet::from(["https://d.invalid".to_owned()]))]),
+        proposals: BTreeMap::new(),
+    };
+    let set_2 = CapturedSet {
+        network_magic: 2,
+        sequence: 2,
+        pools: BTreeMap::from([
+            (hash_a, BTreeSet::from(["https://a.invalid".to_owned()])),
+            (hash_b, BTreeSet::from(["https://b.invalid".to_owned()])),
+            (hash_c, BTreeSet::from(["https://c.invalid".to_owned()])),
+        ]),
+        dreps: BTreeMap::from([(hash_drep, BTreeSet::from(["https://d.invalid".to_owned()]))]),
+        proposals: BTreeMap::new(),
+    };
+    // Pool B departs in epoch 3; pool A and drep remain.
+    let set_3 = CapturedSet {
+        network_magic: 2,
+        sequence: 3,
+        pools: BTreeMap::from([
+            (hash_a, BTreeSet::from(["https://a.invalid".to_owned()])),
+            (hash_c, BTreeSet::from(["https://c.invalid".to_owned()])),
+        ]),
+        dreps: BTreeMap::from([(hash_drep, BTreeSet::from(["https://d.invalid".to_owned()]))]),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+    write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+    write_captured_set(&captured_path(&work, 3), &set_3).unwrap();
+
+    // Drain all three captured sets in a single call, supplying bodies only for
+    // sequence 1 so sequences 2 and 3 must carry them forward in memory.
+    let report = publish_pending(&repo, &work, &mut |set, _| {
+        let mut bodies = Bodies::default();
+        if set.sequence == 1 {
+            bodies.insert(Kind::Pool, hash_a, body_a.clone());
+            bodies.insert(Kind::Pool, hash_b, body_b.clone());
+            bodies.insert(Kind::Drep, hash_drep, body_drep.clone());
+        }
+        Ok(bodies)
+    })
+    .unwrap();
+
+    assert_eq!(report.sequences.len(), 3);
+    assert_eq!(report.sequences[0].action, Action::Published);
+    assert_eq!(report.sequences[0].pools.carried_over, 0);
+    assert_eq!(report.sequences[0].pools.present, 2);
+
+    assert_eq!(report.sequences[1].sequence, 2);
+    assert_eq!(report.sequences[1].pools.expected, 3);
+    assert_eq!(report.sequences[1].pools.present, 2);
+    assert_eq!(report.sequences[1].pools.carried_over, 2);
+    assert_eq!(report.sequences[1].dreps.present, 1);
+    assert_eq!(report.sequences[1].dreps.carried_over, 1);
+
+    assert_eq!(report.sequences[2].sequence, 3);
+    assert_eq!(report.sequences[2].pools.expected, 2);
+    assert_eq!(report.sequences[2].pools.present, 1);
+    assert_eq!(report.sequences[2].pools.carried_over, 1);
+    assert_eq!(report.sequences[2].dreps.present, 1);
+    assert_eq!(report.sequences[2].dreps.carried_over, 1);
+
+    let dir = SnapshotDir::open(&repo_dir).unwrap();
+    let snap_1 = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let snap_2 = dir.pull_sequence(&AnchorsProfile, 2).unwrap();
+    let snap_3 = dir.pull_sequence(&AnchorsProfile, 3).unwrap();
+    assert!(validate(&snap_2, &set_2.expected()).unwrap().is_valid());
+    assert!(validate(&snap_3, &set_3.expected()).unwrap().is_valid());
+
+    let bodies_2 = bodies_of(&snap_2).unwrap();
+    assert_eq!(bodies_2.get(Kind::Pool, &hash_a), Some(body_a.as_slice()));
+    assert_eq!(bodies_2.get(Kind::Pool, &hash_b), Some(body_b.as_slice()));
+    assert_eq!(bodies_2.get(Kind::Pool, &hash_c), None);
+    assert_eq!(
+        bodies_2.get(Kind::Drep, &hash_drep),
+        Some(body_drep.as_slice())
+    );
+
+    let bodies_3 = bodies_of(&snap_3).unwrap();
+    assert_eq!(bodies_3.get(Kind::Pool, &hash_a), Some(body_a.as_slice()));
+    assert_eq!(bodies_3.get(Kind::Pool, &hash_b), None);
+    assert_eq!(bodies_3.get(Kind::Pool, &hash_c), None);
+    assert_eq!(
+        bodies_3.get(Kind::Drep, &hash_drep),
+        Some(body_drep.as_slice())
+    );
+
+    let ins_1 = snap_1.read_inscription().unwrap();
+    let ins_2 = snap_2.read_inscription().unwrap();
+    let ins_3 = snap_3.read_inscription().unwrap();
+    assert_eq!(
+        ins_2.previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: ins_1.digest().unwrap(),
+        })
+    );
+    assert_eq!(
+        ins_3.previous,
+        Some(stelae::inscription::Link {
+            sequence: 2,
+            inscription_digest: ins_2.digest().unwrap(),
+        })
+    );
+}
+
+#[test]
+fn anchors_interrupted_tip_refuses_unvalidated_set_and_wrong_predecessor() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use stelae_anchors::{body_hash, seal, Bodies, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, no_extra_bodies, publish_pending, write_captured_set, AnchorsRepo,
+        CapturedSet, Error as AnchorsError,
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let body_a = b"pool-a-tip-check".to_vec();
+    let hash_a = body_hash(&body_a);
+    let body_b = b"pool-b-tip-check".to_vec();
+    let hash_b = body_hash(&body_b);
+    let hash_c = body_hash(b"pool-c-tip-check");
+
+    // (a) Real epoch-2.tip left behind, then the captured set changes so the
+    // tip does not validate against the captured set.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let scratch = tmp.path().join("scratch");
+        let registry_dir = tmp.path().join("registry");
+        let loopback = Loopback::serve(&registry_dir).unwrap();
+        let root: Repository = loopback.repository("cardano/test").parse().unwrap();
+
+        let set_1 = CapturedSet {
+            network_magic: 2,
+            sequence: 1,
+            pools: BTreeMap::from([(hash_a, BTreeSet::new())]),
+            dreps: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        };
+        write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+        let repo = AnchorsRepo::open_registry(
+            &root,
+            true,
+            Auth::Anonymous,
+            scratch.clone(),
+            Default::default(),
+            &Observer::silent(),
+        )
+        .unwrap();
+        publish_pending(&repo, &work, &mut |_, _| {
+            let mut bodies = Bodies::default();
+            bodies.insert(Kind::Pool, hash_a, body_a.clone());
+            Ok(bodies)
+        })
+        .unwrap();
+        let latest_1 = loopback
+            .manifest("cardano/test/anchors", "latest")
+            .expect("latest at epoch-1");
+
+        // Write a real epoch-2.tip with body_a and refuse PUT epoch-2.
+        let set_2 = CapturedSet {
+            network_magic: 2,
+            sequence: 2,
+            pools: BTreeMap::from([(hash_a, BTreeSet::new()), (hash_b, BTreeSet::new())]),
+            dreps: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        };
+        write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+        loopback.rule(|seen| {
+            if seen.method == "PUT" && seen.path.ends_with("/anchors/manifests/epoch-2") {
+                Verdict::Refuse(400)
+            } else {
+                Verdict::Proceed
+            }
+        });
+        assert!(publish_pending(&repo, &work, &mut no_extra_bodies).is_err());
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2.tip")
+            .is_some());
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+
+        // Change the captured set so the real tip no longer validates.
+        loopback.release();
+        let changed_set_2 = CapturedSet {
+            network_magic: 2,
+            sequence: 2,
+            pools: BTreeMap::from([(hash_b, BTreeSet::new()), (hash_c, BTreeSet::new())]),
+            dreps: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        };
+        write_captured_set(&captured_path(&work, 2), &changed_set_2).unwrap();
+
+        let repo = AnchorsRepo::open_registry(
+            &root,
+            true,
+            Auth::Anonymous,
+            scratch.clone(),
+            Default::default(),
+            &Observer::silent(),
+        )
+        .unwrap();
+        let err = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap_err();
+        assert!(
+            matches!(err, AnchorsError::InvalidTip { sequence: 2, .. }),
+            "{err}"
+        );
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+        assert_eq!(
+            loopback.manifest("cardano/test/anchors", "latest"),
+            Some(latest_1)
+        );
+        assert!(captured_path(&work, 2).exists());
+    }
+
+    // (b) Real epoch-2.tip sealed with another predecessor.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let scratch = tmp.path().join("scratch");
+        let registry_dir = tmp.path().join("registry");
+        let loopback = Loopback::serve(&registry_dir).unwrap();
+        let root: Repository = loopback.repository("cardano/test").parse().unwrap();
+
+        let set_1 = CapturedSet {
+            network_magic: 2,
+            sequence: 1,
+            pools: BTreeMap::from([(hash_a, BTreeSet::new())]),
+            dreps: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        };
+        write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+        let repo = AnchorsRepo::open_registry(
+            &root,
+            true,
+            Auth::Anonymous,
+            scratch.clone(),
+            Default::default(),
+            &Observer::silent(),
+        )
+        .unwrap();
+        publish_pending(&repo, &work, &mut |_, _| {
+            let mut bodies = Bodies::default();
+            bodies.insert(Kind::Pool, hash_a, body_a.clone());
+            Ok(bodies)
+        })
+        .unwrap();
+        let latest_1 = loopback
+            .manifest("cardano/test/anchors", "latest")
+            .expect("latest at epoch-1");
+
+        // Seal a real epoch-2.tip linked to a different predecessor while
+        // refusing PUT epoch-2 so only epoch-2.tip lands.
+        let set_2 = CapturedSet {
+            network_magic: 2,
+            sequence: 2,
+            pools: BTreeMap::from([(hash_a, BTreeSet::new()), (hash_b, BTreeSet::new())]),
+            dreps: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+        };
+        let wrong_prev = stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: Digest::compute(b"another-predecessor-inscription"),
+        };
+        let mut bodies = Bodies::default();
+        bodies.insert(Kind::Pool, hash_a, body_a.clone());
+        bodies.insert(Kind::Pool, hash_b, body_b.clone());
+        loopback.rule(|seen| {
+            if seen.method == "PUT" && seen.path.ends_with("/anchors/manifests/epoch-2") {
+                Verdict::Refuse(400)
+            } else {
+                Verdict::Proceed
+            }
+        });
+        let raw_reg = open_repository(&loopback.repository("cardano/test/anchors"), &scratch);
+        assert!(seal(&raw_reg, 2, 2, Some(wrong_prev), &set_2.expected(), &bodies).is_err());
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2.tip")
+            .is_some());
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+
+        loopback.release();
+        write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+        let repo = AnchorsRepo::open_registry(
+            &root,
+            true,
+            Auth::Anonymous,
+            scratch.clone(),
+            Default::default(),
+            &Observer::silent(),
+        )
+        .unwrap();
+        let err = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap_err();
+        assert!(
+            matches!(err, AnchorsError::InvalidTip { sequence: 2, .. }),
+            "{err}"
+        );
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+        assert_eq!(
+            loopback.manifest("cardano/test/anchors", "latest"),
+            Some(latest_1)
+        );
+        assert!(captured_path(&work, 2).exists());
+    }
+}
+
+#[test]
+fn anchors_publish_recovers_missing_cut_on_rerun_and_continues_lineage() {
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+    use stelae_cardano::{config::AnchorsConfig, publisher::publish_once_with};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let per_epoch = Chain::blocks_per_epoch();
+    let chain = Chain::shelley(3 * per_epoch + 1, |_| {});
+    let node = chain.node();
+    let registry = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(registry.path()).unwrap();
+    let root: Repository = loopback.repository("cardano/test").parse().unwrap();
+    let magic = u64::from(chain.genesis.network_magic());
+    let epoch_len = chain.genesis.shelley.epoch_length.unwrap() as u64;
+
+    // Seed blocks snapshots for epochs 1, 2 and 3.
+    let scratch = tempfile::tempdir().unwrap();
+    let blocks_reg = open_repository(&loopback.repository("cardano/test/blocks"), scratch.path());
+    for seq in 1..=3u64 {
+        let first = (seq - 1) * epoch_len;
+        seal_blank_blocks(
+            &blocks_reg,
+            magic,
+            seq,
+            (seq - 1, first, first + epoch_len - 1),
+        );
+    }
+
+    let dest = || Destination::Repository {
+        direct_s3: None,
+        repository: root.clone(),
+        auth: Auth::Anonymous,
+        insecure: true,
+        scratch_dir: None,
+        concurrency: None,
+        require_new: false,
+    };
+    let on = AnchorsConfig { enabled: true };
+    let off = AnchorsConfig { enabled: false };
+
+    let advance_to = |target: u64| {
+        let mut session = dolos::engine::BulkReplaySession::open(
+            &node.config,
+            chain.genesis.clone(),
+            Some(target),
+        )
+        .unwrap();
+        let cursor = session.committed_position().unwrap();
+        let remaining: Vec<_> = match cursor {
+            None => chain.blocks.clone(),
+            Some(point) => chain
+                .blocks
+                .iter()
+                .filter(|raw| {
+                    pallas::ledger::traverse::MultiEraBlock::decode(raw)
+                        .unwrap()
+                        .slot()
+                        > point.slot()
+                })
+                .cloned()
+                .collect(),
+        };
+        assert!(session.import_blocks(remaining).unwrap().is_boundary());
+        session.finish().unwrap();
+    };
+
+    // Cut 1 with anchors on.
+    advance_to(1);
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &on,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Repository { sequence: 1, .. }
+    ));
+    let summary = summary.unwrap();
+    assert_eq!(summary.sequences.len(), 1);
+    assert_eq!(summary.failures, 0);
+
+    // Cut 2 with anchors off (standing for a kill before anchors capture).
+    advance_to(2);
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &off,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Repository { sequence: 2, .. }
+    ));
+    assert!(summary.is_none());
+    assert!(loopback
+        .manifest("cardano/test/anchors", "epoch-2")
+        .is_none());
+
+    // Rerun at cut 2 with anchors on: Next::Nothing captures cut 2 and drains.
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &on,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, PublishOutcome::Nothing(_)));
+    let summary = summary.unwrap();
+    assert_eq!(summary.sequences.len(), 1);
+    assert_eq!(summary.sequences[0].sequence, 2);
+    assert_eq!(summary.failures, 0);
+
+    // Second rerun at cut 2 is a no-op once anchors already holds epoch-2.
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &on,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, PublishOutcome::Nothing(_)));
+    let summary = summary.unwrap();
+    assert!(summary.sequences.is_empty());
+    assert_eq!(summary.failures, 0);
+
+    // Cut 3 with anchors on.
+    advance_to(3);
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &on,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Repository { sequence: 3, .. }
+    ));
+    let summary = summary.unwrap();
+    assert_eq!(summary.sequences.len(), 1);
+    assert_eq!(summary.sequences[0].sequence, 3);
+    assert_eq!(summary.failures, 0);
+
+    let read = open_repository(&loopback.repository("cardano/test/anchors"), scratch.path());
+    let mut prev = None;
+    for seq in 1..=3u64 {
+        let snap = read.pull_sequence(&AnchorsProfile, seq).unwrap();
+        assert!(validate(&snap, &Expected::default()).unwrap().is_valid());
+        let ins = snap.read_inscription().unwrap();
+        assert_eq!(ins.sequence, seq);
+        assert_eq!(ins.previous, prev);
+        prev = Some(stelae::inscription::Link {
+            sequence: seq,
+            inscription_digest: ins.digest().unwrap(),
+        });
+    }
+    assert_eq!(
+        read.pull_latest(&AnchorsProfile)
+            .unwrap()
+            .read_inscription()
+            .unwrap()
+            .sequence,
+        3
+    );
+}
+
+#[test]
+fn anchors_restored_node_captures_held_cut_and_backfills_linked_lineage() {
+    use pallas::{
+        crypto::hash::{Hash, Hasher},
+        ledger::{
+            addresses::Address,
+            primitives::{conway::Certificate, PoolMetadata, RationalNumber, Set, StakeCredential},
+        },
+    };
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+    use stelae_cardano::config::AnchorsConfig;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let anchor_hash = [0x77u8; 32];
+    let anchor_url = "https://restored-pool.example/meta.json".to_owned();
+    let per_epoch = Chain::blocks_per_epoch();
+    let chain = Chain::shelley(3 * per_epoch + 1, |config| {
+        let operator: Hash<28> = Hasher::<224>::hash(&[0x20u8, 0x21]);
+        let address = Address::from_bech32(&config.address).unwrap();
+        let (credential, _) =
+            dolos_cardano::pallas_extras::address_as_stake_cred(&address).unwrap();
+        let StakeCredential::AddrKeyhash(owner) = credential else {
+            panic!("synthetic address uses a key credential");
+        };
+        let mut reward_account = vec![0xe0];
+        reward_account.extend_from_slice(owner.as_ref());
+        let mut certs = vec![Vec::new(); 3 * per_epoch + 1];
+        certs[0] = vec![vec![
+            Certificate::StakeRegistration(StakeCredential::AddrKeyhash(owner)),
+            Certificate::PoolRegistration {
+                operator,
+                vrf_keyhash: Hash::new([9; 32]),
+                pledge: 0,
+                cost: 0,
+                margin: RationalNumber {
+                    numerator: 0,
+                    denominator: 1,
+                },
+                reward_account: reward_account.into(),
+                pool_owners: Set::from(vec![owner]),
+                relays: Vec::new(),
+                pool_metadata: Some(PoolMetadata {
+                    url: anchor_url.clone(),
+                    hash: anchor_hash.to_vec().into(),
+                }),
+            },
+        ]];
+        config.extra_certs_by_block = certs;
+    });
+
+    for limits in [
+        batch::Limits::ONE,
+        batch::Limits {
+            max_epochs: std::num::NonZeroU64::new(2).unwrap(),
+            scratch: u64::MAX,
+            reserve_per_epoch: 0,
+        },
+    ] {
+        let registry = tempfile::tempdir().unwrap();
+        let loopback = Loopback::serve(registry.path()).unwrap();
+        let repo_url: Repository = loopback.repository("cardano/test").parse().unwrap();
+
+        let node_1 = chain.node();
+        let download_1 = chain.write_immutable(&node_1);
+        let opts = |download: PathBuf, until: u64, enabled: bool| backfill::Options {
+            direct_s3: None,
+            repository: repo_url.clone(),
+            auth: Auth::Anonymous,
+            insecure: true,
+            scratch_dir: None,
+            concurrency: None,
+            monolithic_max: None,
+            download_dir: Some(download),
+            window: 1,
+            until_epoch: Some(until),
+            skip_validation: true,
+            mithril: MithrilSource {
+                aggregator: "http://unused.invalid".to_owned(),
+                genesis_vkey: String::new(),
+            },
+            limits,
+            anchors: AnchorsConfig { enabled },
+        };
+
+        // Publish Dolos and anchors 1.
+        assert_eq!(
+            backfill::run(
+                &node_1.config,
+                &chain.genesis,
+                &opts(download_1.clone(), 1, true),
+                tokio_util::sync::CancellationToken::new(),
+                &(),
+                &Observer::silent(),
+            )
+            .unwrap(),
+            backfill::Outcome::UntilEpoch { sequence: 1 }
+        );
+        // Publish Dolos 2 with anchors off.
+        assert_eq!(
+            backfill::run(
+                &node_1.config,
+                &chain.genesis,
+                &opts(download_1, 2, false),
+                tokio_util::sync::CancellationToken::new(),
+                &(),
+                &Observer::silent(),
+            )
+            .unwrap(),
+            backfill::Outcome::UntilEpoch { sequence: 2 }
+        );
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+
+        let expected_active_2 = {
+            let ws = ReplayWorkspace::open(&node_1.config, chain.genesis.clone()).unwrap();
+            let active = ws.snapshot().active_anchors(2).unwrap();
+            ws.finish().unwrap();
+            active
+        };
+        assert!(expected_active_2.pools.contains_key(&anchor_hash));
+
+        // Restore a fresh node from the registry root at cut 2.
+        let node_2 = chain.node();
+        let init_outcome = initialize::run(
+            &node_2.config,
+            &chain.genesis,
+            &initialize::Options {
+                source: RestoreSource::Repo(repo_url.clone()),
+                point: Point::Latest,
+                auth: Auth::Anonymous,
+                insecure: true,
+                scratch_dir: None,
+                skip_space_check: false,
+                resume: false,
+                allow_genesis: false,
+            },
+            &Observer::silent(),
+        )
+        .unwrap();
+        assert_eq!(init_outcome, initialize::Outcome::Restored { sequence: 2 });
+
+        let restored_active_2 = {
+            let ws = ReplayWorkspace::open(&node_2.config, chain.genesis.clone()).unwrap();
+            let active = ws.snapshot().active_anchors(2).unwrap();
+            ws.finish().unwrap();
+            active
+        };
+        assert_eq!(restored_active_2, expected_active_2);
+
+        // Backfill node 2 until epoch 3 with anchors enabled: cut 2 is captured
+        // from the restored stores and anchors 1 to 3 are linked.
+        let download_2 = chain.write_immutable(&node_2);
+        assert_eq!(
+            backfill::run(
+                &node_2.config,
+                &chain.genesis,
+                &opts(download_2, 3, true),
+                tokio_util::sync::CancellationToken::new(),
+                &(),
+                &Observer::silent(),
+            )
+            .unwrap(),
+            backfill::Outcome::UntilEpoch { sequence: 3 }
+        );
+
+        let scratch = tempfile::tempdir().unwrap();
+        let read = open_repository(&loopback.repository("cardano/test/anchors"), scratch.path());
+        let mut expected = Expected::default();
+        expected.pools.insert(anchor_hash);
+        let mut prev = None;
+        for seq in 1..=3u64 {
+            let snap = read.pull_sequence(&AnchorsProfile, seq).unwrap();
+            let report = validate(&snap, &expected).unwrap();
+            assert!(report.is_valid(), "seq {seq}: {report:?}");
+            let ins = snap.read_inscription().unwrap();
+            assert_eq!(ins.sequence, seq);
+            assert_eq!(ins.previous, prev);
+            prev = Some(stelae::inscription::Link {
+                sequence: seq,
+                inscription_digest: ins.digest().unwrap(),
+            });
+        }
+        assert_eq!(
+            read.pull_latest(&AnchorsProfile)
+                .unwrap()
+                .read_inscription()
+                .unwrap()
+                .sequence,
+            3
+        );
+    }
+}
+
+#[test]
+fn anchors_directory_and_other_registry_do_not_consume_pending_sets() {
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+    use stelae_cardano::{
+        anchors::{
+            bind_repository, captured_dir, list_captured_sets, no_extra_bodies, publish_pending,
+            repository_marker_path, AnchorsRepo, Error as AnchorsError,
+        },
+        config::AnchorsConfig,
+        publisher::{anchors_repository, publish_once_with},
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let node = Node::new();
+    let (genesis, first) = node.replay_to_the_first_boundary();
+    let registry = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(registry.path()).unwrap();
+    let root_a: Repository = loopback.repository("cardano/repo-a").parse().unwrap();
+    let root_b: Repository = loopback.repository("cardano/repo-b").parse().unwrap();
+    let repo_a_name = anchors_repository(&root_a).unwrap().to_string();
+    let repo_b_name = anchors_repository(&root_b).unwrap().to_string();
+
+    // Capture sets 1 and 2 bound to repository A while the node reaches cut 2.
+    {
+        let ws = ReplayWorkspace::open(&node.config, genesis.clone()).unwrap();
+        bind_repository(&node.config.storage.path, &repo_a_name).unwrap();
+        stelae_cardano::anchors::capture(
+            &ws.snapshot(),
+            &node.config.storage.path,
+            genesis.network_magic(),
+            1,
+        )
+        .unwrap();
+        ws.finish().unwrap();
+    }
+    node.replay_to_the_second_boundary(&genesis, &first);
+    {
+        let ws = ReplayWorkspace::open(&node.config, genesis.clone()).unwrap();
+        bind_repository(&node.config.storage.path, &repo_a_name).unwrap();
+        stelae_cardano::anchors::capture(
+            &ws.snapshot(),
+            &node.config.storage.path,
+            genesis.network_magic(),
+            2,
+        )
+        .unwrap();
+        ws.finish().unwrap();
+    }
+
+    // Publish to a directory destination on the same storage at cut 2:
+    // directory X uses its own isolated work directory, leaving A's pending
+    // sets untouched.
+    let dir_x = node.path().join("dir-x");
+    publish_once_with(
+        &node.config,
+        &AnchorsConfig { enabled: true },
+        &genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: dir_x.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(SnapshotDir::open(dir_x.join("anchors"))
+        .unwrap()
+        .pull_sequence(&AnchorsProfile, 2)
+        .is_ok());
+
+    let pending_seqs: Vec<u64> = list_captured_sets(&captured_dir(&node.config.storage.path))
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(pending_seqs, vec![1, 2]);
+    assert!(repository_marker_path(&node.config.storage.path).exists());
+
+    // Attempting to drain into another registry B is refused, naming both A
+    // and B, and leaves A's pending sets intact.
+    let scratch = tempfile::tempdir().unwrap();
+    let repo_b = AnchorsRepo::open_registry(
+        &root_b,
+        true,
+        Auth::Anonymous,
+        scratch.path().to_path_buf(),
+        Default::default(),
+        &Observer::silent(),
+    )
+    .unwrap();
+    let err =
+        publish_pending(&repo_b, &node.config.storage.path, &mut no_extra_bodies).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(
+            err,
+            AnchorsError::RepositoryMismatch {
+                ref recorded,
+                ref target,
+                ..
+            } if recorded == &repo_a_name && target == &repo_b_name
+        ),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&repo_a_name) && msg.contains(&repo_b_name),
+        "{msg}"
+    );
+    assert!(loopback.manifests("cardano/repo-b/anchors").is_empty());
+    assert_eq!(
+        list_captured_sets(&captured_dir(&node.config.storage.path))
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Draining into repository A publishes both 1 and 2 linked and clears the
+    // pending files and marker.
+    let repo_a = AnchorsRepo::open_registry(
+        &root_a,
+        true,
+        Auth::Anonymous,
+        scratch.path().to_path_buf(),
+        Default::default(),
+        &Observer::silent(),
+    )
+    .unwrap();
+    let drained =
+        publish_pending(&repo_a, &node.config.storage.path, &mut no_extra_bodies).unwrap();
+    assert_eq!(drained.sequences.len(), 2);
+    assert!(list_captured_sets(&captured_dir(&node.config.storage.path))
+        .unwrap()
+        .is_empty());
+    assert!(!repository_marker_path(&node.config.storage.path).exists());
+
+    let read = open_repository(
+        &loopback.repository("cardano/repo-a/anchors"),
+        scratch.path(),
+    );
+    let snap_1 = read.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let snap_2 = read.pull_sequence(&AnchorsProfile, 2).unwrap();
+    assert!(validate(&snap_1, &Expected::default()).unwrap().is_valid());
+    assert!(validate(&snap_2, &Expected::default()).unwrap().is_valid());
+    assert_eq!(
+        snap_2.read_inscription().unwrap().previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: snap_1.read_inscription().unwrap().digest().unwrap(),
+        })
+    );
+}
+
+fn chain_with_distinct_epoch_and_mid_epoch_anchors(
+    hash_1: [u8; 32],
+    hash_2: [u8; 32],
+    hash_mid: [u8; 32],
+) -> Chain {
+    use pallas::{
+        crypto::hash::{Hash, Hasher},
+        ledger::{
+            addresses::Address,
+            primitives::{conway::Certificate, PoolMetadata, RationalNumber, Set, StakeCredential},
+        },
+    };
+
+    let per_epoch = Chain::blocks_per_epoch();
+    let total_blocks = 3 * per_epoch + 1;
+    Chain::shelley(total_blocks, |config| {
+        let address = Address::from_bech32(&config.address).unwrap();
+        let (credential, _) =
+            dolos_cardano::pallas_extras::address_as_stake_cred(&address).unwrap();
+        let StakeCredential::AddrKeyhash(owner) = credential else {
+            panic!("synthetic address uses a key credential");
+        };
+        let mut reward_account = vec![0xe0];
+        reward_account.extend_from_slice(owner.as_ref());
+        let pool_reg = |seed: [u8; 2], hash: [u8; 32], url: &str| {
+            let operator: Hash<28> = Hasher::<224>::hash(&seed);
+            Certificate::PoolRegistration {
+                operator,
+                vrf_keyhash: Hash::new([seed[0]; 32]),
+                pledge: 0,
+                cost: 0,
+                margin: RationalNumber {
+                    numerator: 0,
+                    denominator: 1,
+                },
+                reward_account: reward_account.clone().into(),
+                pool_owners: Set::from(vec![owner]),
+                relays: Vec::new(),
+                pool_metadata: Some(PoolMetadata {
+                    url: url.to_owned(),
+                    hash: hash.to_vec().into(),
+                }),
+            }
+        };
+
+        let mut certs = vec![Vec::new(); total_blocks];
+        certs[0] = vec![vec![
+            Certificate::StakeRegistration(StakeCredential::AddrKeyhash(owner)),
+            pool_reg([0x31, 0x01], hash_1, "https://pool-1.example/meta.json"),
+        ]];
+        // Re-register the same operator (zero deposit) so epoch 2 rolls to
+        // hash_2 at cut 2 while keeping pots balanced across the boundary.
+        certs[per_epoch + 1] = vec![vec![pool_reg(
+            [0x31, 0x01],
+            hash_2,
+            "https://pool-2.example/meta.json",
+        )]];
+        // Register a new pool past cut 2 so live pool state changes immediately
+        // mid-epoch 2.
+        certs[2 * per_epoch + 1] = vec![vec![pool_reg(
+            [0x33, 0x03],
+            hash_mid,
+            "https://pool-mid.example/meta.json",
+        )]];
+        config.extra_certs_by_block = certs;
+    })
+}
+
+fn import_blocks_into_mid_epoch(node: &Node, chain: &Chain, count: usize) {
+    let mut session =
+        dolos::engine::BulkReplaySession::open(&node.config, chain.genesis.clone(), None).unwrap();
+    let cursor = session.committed_position().unwrap();
+    let next_blocks: Vec<_> = match cursor {
+        None => chain.blocks.iter().take(count).cloned().collect(),
+        Some(point) => chain
+            .blocks
+            .iter()
+            .filter(|raw| {
+                pallas::ledger::traverse::MultiEraBlock::decode(raw)
+                    .unwrap()
+                    .slot()
+                    > point.slot()
+            })
+            .take(count)
+            .cloned()
+            .collect(),
+    };
+    assert_eq!(next_blocks.len(), count);
+    assert!(!session.import_blocks(next_blocks).unwrap().is_boundary());
+    session.finish().unwrap();
+}
+
+#[test]
+fn anchors_publish_refuses_held_capture_when_stores_are_past_the_cut() {
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+    use stelae_cardano::{
+        anchors::{captured_path, repository_marker_path},
+        config::AnchorsConfig,
+        publisher::publish_once_with,
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let hash_1 = [0x41u8; 32];
+    let hash_2 = [0x42u8; 32];
+    let hash_mid = [0x43u8; 32];
+    let chain = chain_with_distinct_epoch_and_mid_epoch_anchors(hash_1, hash_2, hash_mid);
+    let node = chain.node();
+    let registry = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(registry.path()).unwrap();
+    let root: Repository = loopback.repository("cardano/test").parse().unwrap();
+    let magic = u64::from(chain.genesis.network_magic());
+    let epoch_len = chain.genesis.shelley.epoch_length.unwrap() as u64;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let blocks_reg = open_repository(&loopback.repository("cardano/test/blocks"), scratch.path());
+    for seq in 1..=2u64 {
+        let first = (seq - 1) * epoch_len;
+        seal_blank_blocks(
+            &blocks_reg,
+            magic,
+            seq,
+            (seq - 1, first, first + epoch_len - 1),
+        );
+    }
+
+    let dest = || Destination::Repository {
+        direct_s3: None,
+        repository: root.clone(),
+        auth: Auth::Anonymous,
+        insecure: true,
+        scratch_dir: None,
+        concurrency: None,
+        require_new: false,
+    };
+    let on = AnchorsConfig { enabled: true };
+    let off = AnchorsConfig { enabled: false };
+
+    let advance_to = |target: u64| {
+        let mut session = dolos::engine::BulkReplaySession::open(
+            &node.config,
+            chain.genesis.clone(),
+            Some(target),
+        )
+        .unwrap();
+        let cursor = session.committed_position().unwrap();
+        let remaining: Vec<_> = match cursor {
+            None => chain.blocks.clone(),
+            Some(point) => chain
+                .blocks
+                .iter()
+                .filter(|raw| {
+                    pallas::ledger::traverse::MultiEraBlock::decode(raw)
+                        .unwrap()
+                        .slot()
+                        > point.slot()
+                })
+                .cloned()
+                .collect(),
+        };
+        assert!(session.import_blocks(remaining).unwrap().is_boundary());
+        session.finish().unwrap();
+    };
+
+    // Cut 1 with anchors on.
+    advance_to(1);
+    let active_1 = {
+        let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
+        let active = ws.snapshot().active_anchors(1).unwrap();
+        ws.finish().unwrap();
+        active
+    };
+    assert!(active_1.pools.contains_key(&hash_1));
+    assert!(!active_1.pools.contains_key(&hash_2));
+
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &on,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Repository { sequence: 1, .. }
+    ));
+    let summary = summary.unwrap();
+    assert_eq!(summary.sequences.len(), 1);
+    assert_eq!(summary.failures, 0);
+
+    // Cut 2 with anchors off: Dolos holds 2, anchors latest stays at 1, and
+    // captured/2.json is absent.
+    advance_to(2);
+    let active_2 = {
+        let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
+        let active = ws.snapshot().active_anchors(2).unwrap();
+        ws.finish().unwrap();
+        active
+    };
+    assert!(!active_2.pools.contains_key(&hash_1));
+    assert!(active_2.pools.contains_key(&hash_2));
+    assert!(!active_2.pools.contains_key(&hash_mid));
+    assert_ne!(active_1, active_2);
+
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &off,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        PublishOutcome::Repository { sequence: 2, .. }
+    ));
+    assert!(summary.is_none());
+    assert!(!captured_path(&node.config.storage.path, 2).exists());
+    assert!(loopback
+        .manifest("cardano/test/anchors", "epoch-2")
+        .is_none());
+
+    // Advance stores one block past cut 2 into mid-epoch 2 with a distinct
+    // active anchor set.
+    import_blocks_into_mid_epoch(&node, &chain, 1);
+    {
+        let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
+        {
+            let snap = ws.snapshot();
+            let plan = snap.plan(magic).unwrap();
+            assert_eq!(plan.sequence, 2);
+            assert!(matches!(
+                snap.boundary(&plan),
+                Err(dolos_snapshot::Error::NotABoundary { .. })
+            ));
+            let active_mid = snap.active_anchors(2).unwrap();
+            assert!(active_mid.pools.contains_key(&hash_mid));
+            assert_ne!(active_mid, active_2);
+        }
+        ws.finish().unwrap();
+    }
+
+    // Held-sequence recovery on Next::Nothing must not capture or publish
+    // epoch-2 from mid-epoch stores.
+    let (_, outcome, summary) = publish_once_with(
+        &node.config,
+        &on,
+        &chain.genesis,
+        Selection::default(),
+        dest(),
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, PublishOutcome::Nothing(_)));
+    let summary = summary.unwrap();
+    assert!(summary.sequences.is_empty());
+    assert_eq!(summary.failures, 0);
+    assert!(!captured_path(&node.config.storage.path, 2).exists());
+    assert!(!repository_marker_path(&node.config.storage.path).exists());
+    assert!(loopback
+        .manifest("cardano/test/anchors", "epoch-2")
+        .is_none());
+
+    let read = open_repository(&loopback.repository("cardano/test/anchors"), scratch.path());
+    let latest = read.pull_latest(&AnchorsProfile).unwrap();
+    assert_eq!(latest.read_inscription().unwrap().sequence, 1);
+    let mut expected_1 = Expected::default();
+    expected_1.pools.insert(hash_1);
+    assert!(validate(&latest, &expected_1).unwrap().is_valid());
+}
+
+#[test]
+fn anchors_backfill_refuses_held_capture_when_stores_are_past_the_cut() {
+    use std::cell::RefCell;
+    use stelae_anchors::{validate, AnchorsProfile, Expected};
+    use stelae_cardano::{anchors::captured_path, config::AnchorsConfig};
+
+    #[derive(Default)]
+    struct Tracker {
+        published: RefCell<Vec<u64>>,
+        failed: RefCell<Vec<(u64, String)>>,
+    }
+
+    impl backfill::Replay for Tracker {
+        fn anchors_published(&self, report: &stelae_cardano::anchors::SequenceReport) {
+            self.published.borrow_mut().push(report.sequence);
+        }
+
+        fn anchors_failed(&self, failures: u64, error: &str) {
+            self.failed.borrow_mut().push((failures, error.to_owned()));
+        }
+    }
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let hash_1 = [0x51u8; 32];
+    let hash_2 = [0x52u8; 32];
+    let hash_mid = [0x53u8; 32];
+    let chain = chain_with_distinct_epoch_and_mid_epoch_anchors(hash_1, hash_2, hash_mid);
+    let magic = u64::from(chain.genesis.network_magic());
+
+    for limits in [
+        batch::Limits::ONE,
+        batch::Limits {
+            max_epochs: std::num::NonZeroU64::new(2).unwrap(),
+            scratch: u64::MAX,
+            reserve_per_epoch: 0,
+        },
+    ] {
+        let registry = tempfile::tempdir().unwrap();
+        let loopback = Loopback::serve(registry.path()).unwrap();
+        let repo_url: Repository = loopback.repository("cardano/test").parse().unwrap();
+
+        let node = chain.node();
+        let download = chain.write_immutable(&node);
+        let opts = |until: u64, enabled: bool| backfill::Options {
+            direct_s3: None,
+            repository: repo_url.clone(),
+            auth: Auth::Anonymous,
+            insecure: true,
+            scratch_dir: None,
+            concurrency: None,
+            monolithic_max: None,
+            download_dir: Some(download.clone()),
+            window: 1,
+            until_epoch: Some(until),
+            skip_validation: true,
+            mithril: MithrilSource {
+                aggregator: "http://unused.invalid".to_owned(),
+                genesis_vkey: String::new(),
+            },
+            limits,
+            anchors: AnchorsConfig { enabled },
+        };
+
+        // Publish Dolos and anchors 1.
+        assert_eq!(
+            backfill::run(
+                &node.config,
+                &chain.genesis,
+                &opts(1, true),
+                tokio_util::sync::CancellationToken::new(),
+                &(),
+                &Observer::silent(),
+            )
+            .unwrap(),
+            backfill::Outcome::UntilEpoch { sequence: 1 }
+        );
+        // Publish Dolos 2 with anchors off.
+        assert_eq!(
+            backfill::run(
+                &node.config,
+                &chain.genesis,
+                &opts(2, false),
+                tokio_util::sync::CancellationToken::new(),
+                &(),
+                &Observer::silent(),
+            )
+            .unwrap(),
+            backfill::Outcome::UntilEpoch { sequence: 2 }
+        );
+        assert!(!captured_path(&node.config.storage.path, 2).exists());
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+
+        let active_2 = {
+            let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
+            let active = ws.snapshot().active_anchors(2).unwrap();
+            ws.finish().unwrap();
+            active
+        };
+        assert!(active_2.pools.contains_key(&hash_2));
+        assert!(!active_2.pools.contains_key(&hash_mid));
+
+        // Advance stores one block past cut 2 so they sit mid-epoch 2 with a
+        // distinct active anchor set.
+        import_blocks_into_mid_epoch(&node, &chain, 1);
+        {
+            let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
+            {
+                let snap = ws.snapshot();
+                let plan = snap.plan(magic).unwrap();
+                assert_eq!(plan.sequence, 2);
+                assert!(matches!(
+                    snap.boundary(&plan),
+                    Err(dolos_snapshot::Error::NotABoundary { .. })
+                ));
+                let active_mid = snap.active_anchors(2).unwrap();
+                assert!(active_mid.pools.contains_key(&hash_mid));
+                assert_ne!(active_mid, active_2);
+            }
+            ws.finish().unwrap();
+        }
+
+        // Held-sequence backfill recovery with anchors enabled must refuse to
+        // capture or publish epoch-2 from mid-epoch stores.
+        let tracker = Tracker::default();
+        assert_eq!(
+            backfill::run(
+                &node.config,
+                &chain.genesis,
+                &opts(2, true),
+                tokio_util::sync::CancellationToken::new(),
+                &tracker,
+                &Observer::silent(),
+            )
+            .unwrap(),
+            backfill::Outcome::UntilEpoch { sequence: 2 }
+        );
+        assert!(tracker.published.borrow().is_empty());
+        assert!(tracker.failed.borrow().is_empty());
+        assert!(!captured_path(&node.config.storage.path, 2).exists());
+        assert!(loopback
+            .manifest("cardano/test/anchors", "epoch-2")
+            .is_none());
+
+        let scratch = tempfile::tempdir().unwrap();
+        let read = open_repository(&loopback.repository("cardano/test/anchors"), scratch.path());
+        let latest = read.pull_latest(&AnchorsProfile).unwrap();
+        assert_eq!(latest.read_inscription().unwrap().sequence, 1);
+        let mut expected_1 = Expected::default();
+        expected_1.pools.insert(hash_1);
+        assert!(validate(&latest, &expected_1).unwrap().is_valid());
     }
 }
