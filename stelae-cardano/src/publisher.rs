@@ -396,16 +396,12 @@ impl backfill::Publish for BackfillPublisher<'_> {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        fetcher: &anchors::fetch::Fetcher,
     ) -> Result<anchors::DrainReport, backfill::Error> {
         let repo = open_anchors_registry(self.config, &self.settings, self.observer)
             .map_err(backfill::Error::caller)?;
-        anchors::publish_pending_through(
-            &repo,
-            work_dir,
-            max_sequence,
-            &mut anchors::no_extra_bodies,
-        )
-        .map_err(backfill::Error::caller)
+        anchors::publish_pending_through_fetching(&repo, work_dir, max_sequence, fetcher)
+            .map_err(backfill::Error::caller)
     }
 
     fn anchors_latest(&self) -> Result<Option<u64>, backfill::Error> {
@@ -517,6 +513,60 @@ pub fn publish_once_with(
     (PlanReport, PublishOutcome, Option<anchors::RunSummary>),
     Box<dyn std::error::Error + Send + Sync + 'static>,
 > {
+    let fetcher = anchors::fetch::Fetcher::new(anchors.fetch.clone());
+    publish_once_inner(
+        config,
+        anchors.enabled,
+        &fetcher,
+        genesis,
+        selection,
+        destination,
+        dry_run,
+        observer,
+    )
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[allow(clippy::too_many_arguments)]
+pub fn publish_once_with_fetcher(
+    config: &RootConfig,
+    anchors_enabled: bool,
+    fetcher: &anchors::fetch::Fetcher,
+    genesis: &dolos_core::Genesis,
+    selection: dolos_snapshot::facade::Selection,
+    destination: Destination,
+    dry_run: bool,
+    observer: &Observer,
+) -> Result<
+    (PlanReport, PublishOutcome, Option<anchors::RunSummary>),
+    Box<dyn std::error::Error + Send + Sync + 'static>,
+> {
+    publish_once_inner(
+        config,
+        anchors_enabled,
+        fetcher,
+        genesis,
+        selection,
+        destination,
+        dry_run,
+        observer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_once_inner(
+    config: &RootConfig,
+    anchors_enabled: bool,
+    fetcher: &anchors::fetch::Fetcher,
+    genesis: &dolos_core::Genesis,
+    selection: dolos_snapshot::facade::Selection,
+    destination: Destination,
+    dry_run: bool,
+    observer: &Observer,
+) -> Result<
+    (PlanReport, PublishOutcome, Option<anchors::RunSummary>),
+    Box<dyn std::error::Error + Send + Sync + 'static>,
+> {
     if matches!(destination, Destination::Repository { .. }) && !dry_run {
         batch::refuse_pending(&config.storage.path)?;
     }
@@ -540,7 +590,7 @@ pub fn publish_once_with(
                     )
                 } else {
                     let dir_work = anchors::directory_work_dir(&config.storage.path, &path);
-                    let mut summary = anchors.enabled.then(anchors::RunSummary::default);
+                    let mut summary = anchors_enabled.then(anchors::RunSummary::default);
                     if let Some(summary) = summary.as_mut() {
                         capture_anchors_for_publish(
                             &snapshot,
@@ -556,6 +606,7 @@ pub fn publish_once_with(
                         drain_anchors_for_publish(
                             &dir_work,
                             plan.sequence,
+                            fetcher,
                             || {
                                 anchors::AnchorsRepo::open_directory(
                                     path.join(anchors::ANCHORS_REPOSITORY),
@@ -598,7 +649,7 @@ pub fn publish_once_with(
                 let standing = publisher.standing(&plan)?;
                 match Next::read(standing, plan.sequence, require_new)? {
                     Next::Nothing(message) => {
-                        let summary = if !dry_run && anchors.enabled {
+                        let summary = if !dry_run && anchors_enabled {
                             let mut summary = anchors::RunSummary::default();
                             publish_anchors_at_held(
                                 &config.storage.path,
@@ -606,6 +657,7 @@ pub fn publish_once_with(
                                 &plan,
                                 &snapshot,
                                 &repository,
+                                fetcher,
                                 || open_anchors_registry(config, &settings, observer),
                                 &mut summary,
                             );
@@ -628,7 +680,7 @@ pub fn publish_once_with(
                                 None,
                             )
                         } else {
-                            let mut summary = anchors.enabled.then(anchors::RunSummary::default);
+                            let mut summary = anchors_enabled.then(anchors::RunSummary::default);
                             if let Some(summary) = summary.as_mut() {
                                 match anchors_repository(&repository) {
                                     Ok(anchors_repo) => {
@@ -658,6 +710,7 @@ pub fn publish_once_with(
                                 drain_anchors_for_publish(
                                     &config.storage.path,
                                     plan.sequence,
+                                    fetcher,
                                     || open_anchors_registry(config, &settings, observer),
                                     summary,
                                 );
@@ -735,11 +788,12 @@ fn capture_anchors_for_publish(
 fn drain_anchors_for_publish(
     work_dir: &Path,
     sequence: u64,
+    fetcher: &anchors::fetch::Fetcher,
     open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
     summary: &mut anchors::RunSummary,
 ) {
-    let res = open_repo()
-        .and_then(|repo| anchors::publish_pending(&repo, work_dir, &mut anchors::no_extra_bodies));
+    let res =
+        open_repo().and_then(|repo| anchors::publish_pending_fetching(&repo, work_dir, fetcher));
     match res {
         Ok(report) => {
             for seq_report in report.sequences {
@@ -758,12 +812,14 @@ fn drain_anchors_for_publish(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_anchors_at_held(
     work_dir: &Path,
     network_magic: u32,
     plan: &Plan,
     source: &dyn SnapshotSource,
     network_root: &Repository,
+    fetcher: &anchors::fetch::Fetcher,
     open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
     summary: &mut anchors::RunSummary,
 ) {
@@ -784,7 +840,7 @@ fn publish_anchors_at_held(
                     summary,
                 );
             }
-            match anchors::publish_pending(&repo, work_dir, &mut anchors::no_extra_bodies) {
+            match anchors::publish_pending_fetching(&repo, work_dir, fetcher) {
                 Ok(report) => {
                     for seq_report in report.sequences {
                         summary.record_published(seq_report);
