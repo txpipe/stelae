@@ -20,7 +20,7 @@ use stelae::{
 use stelae_driver::place_layers;
 
 use crate::{
-    compression,
+    check_media_type, compression,
     layer::{read_layer, AnchorsWriter},
     position, read_position, record,
     scope::{shard_of, ShardScope},
@@ -206,16 +206,18 @@ fn malformed(field: impl Into<String>, reason: &str) -> Error {
 fn object<'a>(
     value: &'a Value,
     prefix: &str,
-    allowed: &[&str],
+    allowed: Option<&[&str]>,
 ) -> Result<&'a Map<String, Value>, Error> {
     let map = value
         .as_object()
         .ok_or_else(|| malformed(prefix, "not an object"))?;
-    if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(malformed(
-            format!("{prefix}.{}", extra.escape_debug()),
-            "not a field of this profile",
-        ));
+    if let Some(allowed) = allowed {
+        if let Some(extra) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(malformed(
+                format!("{prefix}.{}", extra.escape_debug()),
+                "not a field of this profile",
+            ));
+        }
     }
     Ok(map)
 }
@@ -234,11 +236,16 @@ fn uint(map: &Map<String, Value>, prefix: &str, key: &str) -> Result<u64, Error>
 /// Read `parameters` back, validating `schemas` and `coverage` and refusing any
 /// other shape.
 pub fn read_parameters(value: &Value) -> Result<Coverage, Error> {
-    let root = object(value, "parameters", &["schemas", "coverage"])?;
+    read_parameters_with(value, true)
+}
+
+fn read_parameters_with(value: &Value, strict: bool) -> Result<Coverage, Error> {
+    let root = object(value, "parameters", Some(&["schemas", "coverage"]))?;
+    let kind_keys = strict.then_some(KINDS.as_slice());
     let schemas = object(
         field(root, "parameters", "schemas")?,
         "parameters.schemas",
-        &KINDS,
+        kind_keys,
     )?;
     for kind in Kind::ALL {
         if uint(schemas, "parameters.schemas", kind.as_str())? == 0 {
@@ -252,14 +259,14 @@ pub fn read_parameters(value: &Value) -> Result<Coverage, Error> {
     let cov = object(
         field(root, "parameters", "coverage")?,
         "parameters.coverage",
-        &KINDS,
+        kind_keys,
     )?;
     let kind_cov = |kind: Kind| -> Result<KindCoverage, Error> {
         let p = format!("parameters.coverage.{kind}");
         let m = object(
             field(cov, "parameters.coverage", kind.as_str())?,
             &p,
-            &["expected", "expectedDigest", "present"],
+            Some(&["expected", "expectedDigest", "present"]),
         )?;
         let expected = uint(m, &p, "expected")?;
         let present = uint(m, &p, "present")?;
@@ -557,6 +564,8 @@ fn check_inscription<'a>(
         let kind: Kind = descriptor.kind.parse().map_err(Offending::doc)?;
         let scope = ShardScope::read_descriptor(pos.network_magic, &descriptor.scope)
             .map_err(|e| Offending::kind(kind, e.to_string()))?;
+        check_media_type(kind, &descriptor.media_type)
+            .map_err(|e| Offending::layer(kind, scope.shard, None, e.to_string()))?;
         if last.is_some_and(|prev| (kind, scope.shard) <= prev) {
             return Err(Offending::layer(
                 kind,
@@ -681,20 +690,57 @@ pub fn validate<S: SnapshotReader>(snapshot: &S, expected: &Expected) -> Result<
 
 /// Read every verified body of a pulled anchors snapshot into a [`Bodies`] map.
 ///
-/// Checks every layer's header network against `position`, every record's body
-/// hash, shard and order, and confirms each layer before returning.
+/// Validates the inscription, `position`, `parameters` (tolerating unknown
+/// optional kinds per profile v1 compatibility while refusing retired known
+/// kinds and required unknown kinds), each layer's media type and header
+/// network, every record's body hash, shard and order, layer integrity on
+/// `finish`, and `coverage.present` per known kind.
 pub fn bodies_of<S: SnapshotReader>(snapshot: &S) -> Result<Bodies, Error> {
     let inscription = snapshot.read_inscription()?;
-    inscription.check_profile_strict(&AnchorsProfile)?;
+    inscription.validate()?;
+    inscription.check_profile(&AnchorsProfile)?;
     if !inscription.diff.is_empty() {
         return Err(malformed("diff", "anchors snapshots carry no diff layers"));
     }
 
+    if let Some(layer) = inscription
+        .unknown_layers(&AnchorsProfile)
+        .into_iter()
+        .find(|layer| layer.scope.get("required") == Some(&Value::Bool(true)))
+    {
+        return Err(Error::RequiredUnknownLayer {
+            kind: layer.kind.clone(),
+            scope: layer.scope.clone(),
+        });
+    }
+
     let pos = read_position(&inscription.position)?;
+    if pos.epoch != inscription.sequence {
+        return Err(malformed(
+            "position.epoch",
+            &format!(
+                "position.epoch ({}) does not equal sequence ({})",
+                pos.epoch, inscription.sequence
+            ),
+        ));
+    }
+
+    let declared = read_parameters_with(&inscription.parameters, false)?;
+
+    let mut known_layers = Vec::new();
+    for descriptor in &inscription.tip {
+        let Ok(kind) = descriptor.kind.parse::<Kind>() else {
+            continue;
+        };
+        check_media_type(kind, &descriptor.media_type)?;
+        known_layers.push(descriptor);
+    }
+
     let index = snapshot.blob_index()?;
     let mut bodies = Bodies::default();
+    let mut observed = [0u64; 3];
 
-    for descriptor in &inscription.tip {
+    for descriptor in known_layers {
         let mut reader = read_layer(snapshot, &index, descriptor)?;
         let (kind, scope) = (reader.kind(), *reader.scope());
         if scope.network_magic != pos.network_magic {
@@ -706,11 +752,24 @@ pub fn bodies_of<S: SnapshotReader>(snapshot: &S) -> Result<Bodies, Error> {
             });
         }
         let target = bodies.of_mut(kind);
+        let kind_idx = kind as usize;
         for item in reader.by_ref() {
             let record = item?;
             target.insert(record.hash, record.body);
+            observed[kind_idx] += 1;
         }
         reader.finish()?;
+    }
+
+    for kind in Kind::ALL {
+        let decl = declared.of(kind).present;
+        let obs = observed[kind as usize];
+        if decl != obs {
+            return Err(malformed(
+                format!("parameters.coverage.{kind}.present"),
+                &format!("coverage declares present {decl}, layers hold {obs}"),
+            ));
+        }
     }
 
     Ok(bodies)
@@ -728,21 +787,25 @@ fn is_payload_defect(error: &Error) -> bool {
         | Error::MalformedScope(_)
         | Error::MalformedInscription { .. }
         | Error::NetworkMismatch { .. } => true,
-        Error::Stelae(e) => matches!(
-            e,
-            stelae::Error::NonCanonicalCbor { .. }
-                | stelae::Error::TruncatedCbor { .. }
-                | stelae::Error::CborTooDeep { .. }
-                | stelae::Error::RecordTooLarge { .. }
-                | stelae::Error::TrailingCbor { .. }
-                | stelae::Error::MalformedHeader(_)
-                | stelae::Error::MalformedRecord { .. }
-                | stelae::Error::LayerMismatch { .. }
-                | stelae::Error::DecompressedTooLarge { .. }
-                | stelae::Error::DigestMismatch { .. }
-                | stelae::Error::UnknownLayerKind { .. }
-                | stelae::Error::InvalidMediaType { .. }
-        ),
+        Error::Stelae(e) => {
+            e.is_blob_refusal()
+                || matches!(
+                    e,
+                    stelae::Error::NonCanonicalCbor { .. }
+                        | stelae::Error::TruncatedCbor { .. }
+                        | stelae::Error::CborTooDeep { .. }
+                        | stelae::Error::RecordTooLarge { .. }
+                        | stelae::Error::TrailingCbor { .. }
+                        | stelae::Error::MalformedHeader(_)
+                        | stelae::Error::MalformedRecord { .. }
+                        | stelae::Error::LayerMismatch { .. }
+                        | stelae::Error::DecompressedTooLarge { .. }
+                        | stelae::Error::DigestMismatch { .. }
+                        | stelae::Error::UnknownProfile { .. }
+                        | stelae::Error::UnknownLayerKind { .. }
+                        | stelae::Error::InvalidMediaType { .. }
+                )
+        }
         _ => false,
     }
 }

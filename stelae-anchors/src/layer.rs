@@ -184,6 +184,7 @@ impl<R: Read> AnchorsReader<R> {
         }
 
         let kind: Kind = header.kind.parse()?;
+        crate::check_media_type(kind, &descriptor.media_type)?;
         let scope = ShardScope::read_header(header.scope.as_bytes())?;
         let described = ShardScope::read_descriptor(scope.network_magic, &descriptor.scope)?;
 

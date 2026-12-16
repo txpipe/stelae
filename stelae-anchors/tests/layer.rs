@@ -509,6 +509,39 @@ fn the_reader_refuses_a_descriptor_of_another_kind() {
     );
 }
 
+#[test]
+fn the_reader_refuses_wrong_media_type_version_or_codec() {
+    let dir = tempfile::tempdir().unwrap();
+    let snapshot = SnapshotDir::create(dir.path().join("snapshot")).unwrap();
+    let written =
+        write_layer(&snapshot, Kind::Pool, scope(), COMPRESSION_LEVEL, fixture()).unwrap();
+
+    for bad_mt in [
+        "application/vnd.cardano.stelae.anchors-pool.v2+zstd",
+        "application/vnd.cardano.stelae.anchors-pool.v1+gzip",
+    ] {
+        let mut bad = written.descriptor.clone();
+        bad.media_type = bad_mt.to_owned();
+
+        let blob = File::open(snapshot.blob_path(&written.digests.blob_digest)).unwrap();
+        let err = AnchorsReader::open(blob, &bad).err().unwrap();
+        assert!(
+            matches!(err, Error::Stelae(stelae::Error::InvalidMediaType { .. })),
+            "{bad_mt}: {err:?}"
+        );
+
+        let blob = File::open(snapshot.blob_path(&written.digests.blob_digest)).unwrap();
+        let layer =
+            stelae::LayerReader::new(blob, &AnchorsProfile, &bad, stelae_anchors::layer::limits())
+                .unwrap();
+        let err = AnchorsReader::from_layer(layer, &bad).err().unwrap();
+        assert!(
+            matches!(err, Error::Stelae(stelae::Error::InvalidMediaType { .. })),
+            "{bad_mt}: {err:?}"
+        );
+    }
+}
+
 /// A sink that fails one write with an I/O error and records any later calls.
 struct FlakyWriter {
     fail_on_call: usize,

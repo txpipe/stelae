@@ -1547,25 +1547,17 @@ fn is_absent_blob(error: &Error) -> bool {
     }
 }
 
-impl Error {
-    /// Whether a pull failed because the registry served a blob that is not the
-    /// one its descriptor names: bytes that hash to another digest, or more of
-    /// them than the descriptor claims.
-    ///
-    /// A refusal of the snapshot, where everything else [`Error::Registry`]
-    /// carries is a registry or a disk that could not answer.
-    pub fn is_blob_refusal(&self) -> bool {
-        use oci_client::errors::{DigestError, OciDistributionError as E};
+/// Whether a registry error is a refusal of the blob's bytes rather than a
+/// transport or server fault.
+pub(crate) fn is_blob_refusal(error: &oci_client::errors::OciDistributionError) -> bool {
+    use oci_client::errors::{DigestError, OciDistributionError as E};
 
-        match self {
-            Error::Registry(E::DigestError(DigestError::VerificationError { .. })) => true,
-            Error::Registry(E::IoError(io)) => io
-                .get_ref()
-                .is_some_and(|inner| inner.is::<BlobPastDescriptor>()),
-            // Judged by the last attempt: the wrong bytes on that one.
-            Error::RetriesExhausted { source, .. } => source.is_blob_refusal(),
-            _ => false,
-        }
+    match error {
+        E::DigestError(DigestError::VerificationError { .. }) => true,
+        E::IoError(io) => io
+            .get_ref()
+            .is_some_and(|inner| inner.is::<BlobPastDescriptor>()),
+        _ => false,
     }
 }
 

@@ -111,6 +111,14 @@ pub enum Error {
     /// A snapshot whose link does not fit where it stands in its lineage.
     #[error("cannot seal the anchors snapshot at sequence {sequence}: {reason}")]
     Lineage { sequence: u64, reason: String },
+
+    /// A layer of a kind this implementation does not know whose scope marks it
+    /// required, so skipping it would yield a partial read.
+    #[error("snapshot requires unknown layer kind {kind:?} with scope {scope}")]
+    RequiredUnknownLayer {
+        kind: String,
+        scope: serde_json::Value,
+    },
 }
 
 fn describe_order(last: &[u8; 32], hash: &[u8; 32]) -> String {
@@ -149,6 +157,19 @@ impl Kind {
     pub fn media_type(self) -> String {
         format!("application/vnd.cardano.stelae.{self}.v1+zstd")
     }
+}
+
+/// Refuse a descriptor whose media type does not match `kind`'s profile v1
+/// payload version and codec.
+pub(crate) fn check_media_type(kind: Kind, media_type: &str) -> Result<(), stelae::Error> {
+    let expected = kind.media_type();
+    if media_type != expected {
+        return Err(stelae::Error::InvalidMediaType {
+            value: media_type.to_owned(),
+            reason: format!("expected {expected:?} for kind {kind:?}"),
+        });
+    }
+    Ok(())
 }
 
 impl fmt::Display for Kind {
