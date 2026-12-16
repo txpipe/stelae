@@ -491,10 +491,41 @@ impl Error {
         }
     }
 
+    /// Whether a pull failed because a registry served a blob that is not the
+    /// one its descriptor names: bytes that hash to another digest, or more of
+    /// them than the descriptor claims.
+    ///
+    /// A refusal of the snapshot, where every other registry error is a remote
+    /// or disk that could not answer. Always `false` without the `oci` feature.
+    pub fn is_blob_refusal(&self) -> bool {
+        match self {
+            #[cfg(feature = "oci")]
+            Error::Registry(error) => oci::is_blob_refusal(error),
+            #[cfg(feature = "oci")]
+            Error::RetriesExhausted { source, .. } => source.is_blob_refusal(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn malformed(kind: &'static str, reason: impl Into<String>) -> Self {
         Self::MalformedRecord {
             kind,
             reason: reason.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_blob_refusal_is_callable_without_oci_feature() {
+        assert!(!Error::Io(std::io::Error::other("disk")).is_blob_refusal());
+        assert!(!Error::LayerNotFound {
+            kind: "anchors-pool".to_owned(),
+            diff_id: "sha256:00".to_owned(),
+        }
+        .is_blob_refusal());
     }
 }

@@ -1215,6 +1215,131 @@ fn a_chain_resolves_off_the_registry() {
     assert!(err.is_absent(), "{err:?}");
 }
 
+/// Seal a three-sequence lineage where every inscription carries an empty
+/// `diff`: sequences 1 and 2 carry layers in `tip` only, and sequence 3 carries
+/// no layer at all (empty `diff` and empty `tip`, so no tip manifest).
+fn publish_empty_diff_lineage<W: SnapshotWriter>(registry: &W) -> Vec<Inscription> {
+    let mut published = Vec::new();
+
+    for sequence in 1..=3u64 {
+        let mut tip = Vec::new();
+        if sequence <= 2 {
+            let (header, scope) = index_scope(sequence);
+            let records: Vec<CanonicalCbor> = (1..=sequence).map(note_record).collect();
+            let written = registry
+                .write_layer(
+                    &ToyProfile,
+                    &LayerSpec::new("index", header, scope),
+                    COMPRESSION_LEVEL,
+                    &records,
+                )
+                .unwrap();
+            tip.push(written.descriptor);
+        }
+
+        let mut inscription = Inscription::new(
+            &ToyProfile,
+            sequence,
+            json!({"chapter": sequence}),
+            json!({}),
+            Compression {
+                algo: "zstd".to_owned(),
+                level: COMPRESSION_LEVEL as i64,
+            },
+        );
+        inscription.previous = link_for(published.last(), sequence).unwrap();
+        inscription.tip = tip;
+
+        registry.seal(&ToyProfile, &inscription).unwrap();
+        published.push(inscription);
+    }
+
+    published
+}
+
+/// An inscription with an empty `diff` — including one with an empty `tip` as
+/// well — survives the manifest, pull and chain-resolve checks against a real
+/// OCI registry.
+#[test]
+#[ignore = "spawns a registry"]
+fn an_empty_diff_lineage_resolves_off_the_registry() {
+    let _serial = exclusive();
+
+    let fixture = Fixture::spawn();
+    let registry = fixture.registry("stelae/empty-diff");
+    let published = publish_empty_diff_lineage(&registry);
+
+    // Each diff manifest on the wire carries an empty `layers` array.
+    for inscription in &published {
+        let tag = ToyProfile.tag_for_sequence(inscription.sequence).unwrap();
+        let diff: Manifest =
+            serde_json::from_slice(&fixture.manifest_raw("stelae/empty-diff", &tag)).unwrap();
+        assert!(diff.layers.is_empty());
+        assert_eq!(diff.artifact_type.as_deref(), Some(SNAPSHOT_ENVELOPE));
+        assert_eq!(
+            diff.config.digest,
+            inscription.digest().unwrap().to_string()
+        );
+    }
+
+    // Sequence 2: empty diff, one tip layer, resolves through sequence 1.
+    let seq2 = registry.resolve_sequence(&ToyProfile, 2).unwrap();
+    assert!(seq2.manifest().layers.is_empty());
+    assert_eq!(seq2.tip_manifest().unwrap().layers.len(), 1);
+    let chain2 = seq2.chain().unwrap();
+    assert_eq!(chain2.inscriptions(), &published[..2]);
+    let layers2: Vec<LayerDescriptor> = chain2.descriptors().cloned().collect();
+    assert_eq!(layers2, published[1].tip);
+    assert_eq!(
+        restored(&seq2, &layers2),
+        vec![(1..=2)
+            .map(|id| note_record(id).as_bytes().to_vec())
+            .collect::<Vec<_>>()]
+    );
+
+    // Sequence 3 (latest): empty diff and empty tip, no tip manifest.
+    for seq3 in [
+        registry.resolve_sequence(&ToyProfile, 3).unwrap(),
+        registry.resolve_latest(&ToyProfile).unwrap(),
+    ] {
+        assert!(seq3.manifest().layers.is_empty());
+        assert!(seq3.tip_manifest().is_none());
+        let chain3 = seq3.chain().unwrap();
+        assert_eq!(chain3.inscriptions(), &published[..]);
+        assert!(chain3.layers().is_empty());
+    }
+}
+
+/// Same empty-`diff` lineage check against the in-process fault registry, so
+/// CI exercises it even when the container lane does not run.
+#[test]
+fn an_empty_diff_lineage_resolves_through_the_oci_transport() {
+    let fault = FaultRegistry::spawn();
+    let published = publish_empty_diff_lineage(&faulty(&fault, "stelae/empty-diff"));
+    let registry = walking(&fault, "stelae/empty-diff", 2);
+
+    let seq2 = registry.resolve_sequence(&ToyProfile, 2).unwrap();
+    assert!(seq2.manifest().layers.is_empty());
+    assert_eq!(seq2.tip_manifest().unwrap().layers.len(), 1);
+    let chain2 = seq2.chain().unwrap();
+    assert_eq!(chain2.inscriptions(), &published[..2]);
+    let layers2: Vec<LayerDescriptor> = chain2.descriptors().cloned().collect();
+    assert_eq!(layers2, published[1].tip);
+    assert_eq!(
+        restored(&seq2, &layers2),
+        vec![(1..=2)
+            .map(|id| note_record(id).as_bytes().to_vec())
+            .collect::<Vec<_>>()]
+    );
+
+    let seq3 = registry.resolve_latest(&ToyProfile).unwrap();
+    assert!(seq3.manifest().layers.is_empty());
+    assert!(seq3.tip_manifest().is_none());
+    let chain3 = seq3.chain().unwrap();
+    assert_eq!(chain3.inscriptions(), &published[..]);
+    assert!(chain3.layers().is_empty());
+}
+
 /// Done criterion 2: the second push moves only what the registry lacks, and
 /// the transport says so in a number.
 ///
