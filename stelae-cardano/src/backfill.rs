@@ -379,13 +379,15 @@ pub trait Publish {
         source: &dyn SnapshotSource,
     ) -> Result<Committed, Error>;
     /// Drain captured anchors sets up to `max_sequence` (or all when `None`)
-    /// from `work_dir` in ascending sequence order.
+    /// from `work_dir` in ascending sequence order, using `fetcher` for
+    /// missing bodies.
     fn anchors(
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        fetcher: &anchors::fetch::Fetcher,
     ) -> Result<anchors::DrainReport, Error> {
-        let _ = (work_dir, max_sequence);
+        let _ = (work_dir, max_sequence, fetcher);
         Ok(anchors::DrainReport::default())
     }
     /// Latest sequence held by the anchors repository, when known.
@@ -887,24 +889,26 @@ impl<W: Workspace> Driver<'_, W> {
     /// batch. A failing source closes the batch too, unless something fails
     /// before the journal records that, and the run still ends on that failure.
     pub fn run(&self) -> Result<Outcome, Error> {
+        let fetcher = anchors::fetch::Fetcher::new(self.anchors.fetch.clone())
+            .with_cancel(self.cancel.clone());
         if self.batching.limits.is_one() {
-            return self.run_one();
+            return self.run_one(&fetcher);
         }
         let failures = Cell::new(0u64);
         loop {
             match self.prepare_with(&failures) {
                 Ok(Outcome::BatchReady { .. }) => {
-                    self.flush(&failures)?;
+                    self.flush(&fetcher, &failures)?;
                 }
                 Ok(outcome) => {
                     if failures.get() == 0 {
-                        self.drain_anchors(None, &failures);
+                        self.drain_anchors(None, &fetcher, &failures);
                     }
                     return Ok(outcome);
                 }
                 Err(failure) if failure.is_source_failure() && !self.aborted() => {
                     warn!(error = %failure, "reading the source failed");
-                    return Err(match self.flush_open_batch(&failures) {
+                    return Err(match self.flush_open_batch(&fetcher, &failures) {
                         Ok(()) => failure,
                         Err(flush) => Error::SourceAndFlush {
                             failure: Box::new(failure),
@@ -919,11 +923,15 @@ impl<W: Workspace> Driver<'_, W> {
 
     /// Close what the batch prepared at the frontier the stores reached, and
     /// publish it.
-    fn flush_open_batch(&self, failures: &Cell<u64>) -> Result<(), Error> {
+    fn flush_open_batch(
+        &self,
+        fetcher: &anchors::fetch::Fetcher,
+        failures: &Cell<u64>,
+    ) -> Result<(), Error> {
         let mut batch = self.open_batch()?;
         if batch.is_empty() {
             if failures.get() == 0 {
-                self.drain_anchors(None, failures);
+                self.drain_anchors(None, fetcher, failures);
             }
             return Ok(());
         }
@@ -935,7 +943,7 @@ impl<W: Workspace> Driver<'_, W> {
             .map_err(Error::Planning);
         let cursor = finish_both(cursor, workspace.finish().map_err(Error::in_replay))?;
         batch.close(Flush::EndOfSource, cursor.as_ref())?;
-        self.flush(failures)
+        self.flush(fetcher, failures)
     }
 
     /// Prepare until a batch closes, which publishes nothing.
@@ -1003,13 +1011,18 @@ impl<W: Workspace> Driver<'_, W> {
         }
     }
 
-    fn drain_anchors(&self, max_sequence: Option<u64>, failures: &Cell<u64>) {
+    fn drain_anchors(
+        &self,
+        max_sequence: Option<u64>,
+        fetcher: &anchors::fetch::Fetcher,
+        failures: &Cell<u64>,
+    ) {
         if !self.anchors.enabled {
             return;
         }
         match self
             .publish
-            .anchors(&self.batching.storage_path, max_sequence)
+            .anchors(&self.batching.storage_path, max_sequence, fetcher)
         {
             Ok(report) => {
                 for sequence in &report.sequences {
@@ -1039,7 +1052,7 @@ impl<W: Workspace> Driver<'_, W> {
         Ok(width)
     }
 
-    fn run_one(&self) -> Result<Outcome, Error> {
+    fn run_one(&self, fetcher: &anchors::fetch::Fetcher) -> Result<Outcome, Error> {
         let width = self.begin()?;
         batch::clear_if_drained(&self.batching.storage_path)?;
         batch::refuse_pending(&self.batching.storage_path)?;
@@ -1049,7 +1062,7 @@ impl<W: Workspace> Driver<'_, W> {
             if self.aborted() {
                 return Err(Error::Interrupted);
             }
-            let (target, prune) = match self.publish_pending(width, &failures)? {
+            let (target, prune) = match self.publish_pending(width, fetcher, &failures)? {
                 Step::Done { sequence } => return Ok(Outcome::UntilEpoch { sequence }),
                 Step::Ready(_) => unreachable!("a batch of one has nothing to close"),
                 Step::Extend { target, prune } => (target, prune),
@@ -1120,10 +1133,10 @@ impl<W: Workspace> Driver<'_, W> {
     /// Stage a closed batch once and publish it in order, reading the stores
     /// and writing none, so replay stays where the batch closed until the last
     /// sequence commits.
-    fn flush(&self, failures: &Cell<u64>) -> Result<(), Error> {
+    fn flush(&self, fetcher: &anchors::fetch::Fetcher, failures: &Cell<u64>) -> Result<(), Error> {
         let mut batch = self.open_batch()?;
         let workspace = self.open()?;
-        let result = self.publish_batch(&workspace.snapshot(), &mut batch, failures);
+        let result = self.publish_batch(&workspace.snapshot(), &mut batch, fetcher, failures);
         finish_both(result, workspace.finish().map_err(Error::in_replay))?;
         Ok(batch.clear()?)
     }
@@ -1132,6 +1145,7 @@ impl<W: Workspace> Driver<'_, W> {
         &self,
         source: &dyn SnapshotSource,
         batch: &mut Batch,
+        fetcher: &anchors::fetch::Fetcher,
         failures: &Cell<u64>,
     ) -> Result<(), Error> {
         // A crash after the journal moved left that bundle behind.
@@ -1139,7 +1153,7 @@ impl<W: Workspace> Driver<'_, W> {
         let mut rebuilt = false;
         loop {
             let staged = self.stage(source, batch)?;
-            match self.publish_staged(source, batch, &staged, failures) {
+            match self.publish_staged(source, batch, &staged, fetcher, failures) {
                 Err(Error::Batch(batch::Error::RunsUnusable { source, .. })) if !rebuilt => {
                     warn!(error = %source, "the staged runs can't finish a publication: staging them again");
                     rebuilt = true;
@@ -1192,6 +1206,7 @@ impl<W: Workspace> Driver<'_, W> {
         source: &dyn SnapshotSource,
         batch: &mut Batch,
         staged: &Staged,
+        fetcher: &anchors::fetch::Fetcher,
         failures: &Cell<u64>,
     ) -> Result<(), Error> {
         for bundle in batch.bundles()? {
@@ -1212,7 +1227,7 @@ impl<W: Workspace> Driver<'_, W> {
             let committed_sequence = committed.sequence;
             batch.commit(committed)?;
             self.report(batch);
-            self.drain_anchors(Some(committed_sequence), failures);
+            self.drain_anchors(Some(committed_sequence), fetcher, failures);
         }
         Ok(())
     }
@@ -1645,9 +1660,14 @@ impl<W: Workspace> Driver<'_, W> {
         }
     }
 
-    fn publish_pending(&self, width: u64, failures: &Cell<u64>) -> Result<Step, Error> {
+    fn publish_pending(
+        &self,
+        width: u64,
+        fetcher: &anchors::fetch::Fetcher,
+        failures: &Cell<u64>,
+    ) -> Result<Step, Error> {
         let workspace = self.open()?;
-        let result = self.plan_pending(&workspace.snapshot(), width, failures);
+        let result = self.plan_pending(&workspace.snapshot(), width, fetcher, failures);
         finish_both(result, workspace.finish().map_err(Error::in_replay))
     }
 
@@ -1658,6 +1678,7 @@ impl<W: Workspace> Driver<'_, W> {
         &self,
         source: &dyn SnapshotSource,
         width: u64,
+        fetcher: &anchors::fetch::Fetcher,
         failures: &Cell<u64>,
     ) -> Result<Step, Error> {
         let Some(cursor) = source.committed_position().map_err(Error::Planning)? else {
@@ -1693,10 +1714,10 @@ impl<W: Workspace> Driver<'_, W> {
                     other => other.map(Ok),
                 },
             )??;
-            self.drain_anchors(Some(sequence), failures);
+            self.drain_anchors(Some(sequence), fetcher, failures);
         } else {
             self.capture_anchors(source, &plan, true, failures);
-            self.drain_anchors(Some(sequence), failures);
+            self.drain_anchors(Some(sequence), fetcher, failures);
         }
         cleanup_below(&self.immutable_dir(), consumed)?;
         if self.until_epoch.is_some_and(|until| sequence >= until) {

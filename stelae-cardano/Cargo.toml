@@ -33,7 +33,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 sha2 = "0.10.9"
 tempfile = "3.20.0"
 thiserror = "2.0.12"
-tokio = { version = "1.47", features = ["rt", "rt-multi-thread", "signal"] }
+tokio = { version = "1.47", features = ["net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.11", features = ["rt"] }
 toml = "0.8.13"
 tracing = "0.1.37"

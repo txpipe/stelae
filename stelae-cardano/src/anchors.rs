@@ -7,6 +7,8 @@
 //! over still-expected bodies from `latest`, accepting valid held tags, and
 //! finishing interrupted `epoch-N.tip` uploads.
 
+pub mod fetch;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
@@ -164,10 +166,17 @@ pub struct SequenceReport {
     pub pools: KindReport,
     pub dreps: KindReport,
     pub proposals: KindReport,
+    pub fetch: fetch::FetchReport,
 }
 
 impl SequenceReport {
-    fn new(sequence: u64, action: Action, coverage: &Coverage, carried: [u64; 3]) -> Self {
+    fn new(
+        sequence: u64,
+        action: Action,
+        coverage: &Coverage,
+        carried: [u64; 3],
+        fetch: fetch::FetchReport,
+    ) -> Self {
         let kind = |k: Kind| {
             let c = coverage.of(k);
             KindReport {
@@ -182,6 +191,7 @@ impl SequenceReport {
             pools: kind(Kind::Pool),
             dreps: kind(Kind::Drep),
             proposals: kind(Kind::Proposal),
+            fetch,
         }
     }
 
@@ -207,6 +217,13 @@ impl SequenceReport {
             proposals_expected = self.proposals.expected,
             proposals_present = self.proposals.present,
             proposals_carried_over = self.proposals.carried_over,
+            fetched = self.fetch.fetched,
+            fetch_connection_failures = self.fetch.failures.connection,
+            fetch_http_status_failures = self.fetch.failures.http_status,
+            fetch_hash_mismatch_failures = self.fetch.failures.hash_mismatch,
+            fetch_size_failures = self.fetch.failures.size,
+            fetch_refused_address_failures = self.fetch.failures.refused_address,
+            fetch_deadline_reached = self.fetch.deadline_reached,
             "anchors snapshot"
         );
     }
@@ -260,12 +277,31 @@ impl RunSummary {
                 last.proposals.carried_over,
             )
         });
+        let mut total_fetch = fetch::FetchReport::default();
+        for seq in &self.sequences {
+            total_fetch.merge(seq.fetch);
+        }
+        let fetch_detail = if total_fetch.fetched > 0
+            || !total_fetch.failures.is_empty()
+            || total_fetch.deadline_reached
+        {
+            let mut s = format!(", fetch: {} fetched", total_fetch.fetched);
+            if !total_fetch.failures.is_empty() {
+                s.push_str(&format!(", failures: {}", total_fetch.failures));
+            }
+            if total_fetch.deadline_reached {
+                s.push_str(", deadline reached");
+            }
+            s
+        } else {
+            String::new()
+        };
         let last_err = match (&self.last_error, self.failures) {
             (Some(err), f) if f > 0 => format!(" (last: {err})"),
             _ => String::new(),
         };
         format!(
-            "anchors: {n} {seq_noun} published{}, {} {fail_noun}{last_err}",
+            "anchors: {n} {seq_noun} published{}, {} {fail_noun}{last_err}{fetch_detail}",
             detail.unwrap_or_default(),
             self.failures,
         )
@@ -366,6 +402,10 @@ pub enum Error {
         sequence: u64,
         reason: String,
     },
+    #[error("fetching anchors: {0}")]
+    Fetch(String),
+    #[error("fetching anchors cancelled")]
+    FetchCancelled,
 }
 
 impl Error {
@@ -879,6 +919,16 @@ pub fn publish_pending(
     publish_pending_through(repo, work_dir, None, supply)
 }
 
+/// Publish every captured set under `work_dir/anchors/captured/` in ascending
+/// sequence order, fetching missing bodies with `fetcher`.
+pub fn publish_pending_fetching(
+    repo: &AnchorsRepo,
+    work_dir: &Path,
+    fetcher: &fetch::Fetcher,
+) -> Result<DrainReport, Error> {
+    publish_pending_through_fetching(repo, work_dir, None, fetcher)
+}
+
 /// Publish captured sets under `work_dir/anchors/captured/` in ascending
 /// sequence order up to `max_sequence` (or all when `None`), removing each file
 /// once its sequence is committed.
@@ -887,6 +937,34 @@ pub fn publish_pending_through(
     work_dir: &Path,
     max_sequence: Option<u64>,
     supply: &mut BodyProvider<'_>,
+) -> Result<DrainReport, Error> {
+    publish_pending_with(repo, work_dir, max_sequence, &mut |set, held| {
+        Ok((supply(set, held)?, fetch::FetchReport::default()))
+    })
+}
+
+/// Publish captured sets under `work_dir/anchors/captured/` up to
+/// `max_sequence` (or all when `None`), fetching missing bodies with `fetcher`.
+pub fn publish_pending_through_fetching(
+    repo: &AnchorsRepo,
+    work_dir: &Path,
+    max_sequence: Option<u64>,
+    fetcher: &fetch::Fetcher,
+) -> Result<DrainReport, Error> {
+    publish_pending_with(repo, work_dir, max_sequence, &mut |set, held| {
+        let out = fetcher.fetch_missing(set, held)?;
+        Ok((out.bodies, out.report))
+    })
+}
+
+type ReportedProvider<'a> =
+    dyn FnMut(&CapturedSet, &Bodies) -> Result<(Bodies, fetch::FetchReport), Error> + 'a;
+
+fn publish_pending_with(
+    repo: &AnchorsRepo,
+    work_dir: &Path,
+    max_sequence: Option<u64>,
+    supply: &mut ReportedProvider<'_>,
 ) -> Result<DrainReport, Error> {
     let dir = captured_dir(work_dir);
     let all_pending = list_captured_sets(&dir)?;
@@ -950,7 +1028,7 @@ fn publish_one(
     repo: &AnchorsRepo,
     set: &CapturedSet,
     latest: &mut Option<LatestState>,
-    supply: &mut BodyProvider<'_>,
+    supply: &mut ReportedProvider<'_>,
 ) -> Result<SequenceReport, Error> {
     let repo_name = repo.name();
     let seq = set.sequence;
@@ -983,6 +1061,7 @@ fn publish_one(
                 },
                 &coverage,
                 [0; 3],
+                fetch::FetchReport::default(),
             ));
         }
         if latest_seq.checked_add(1) != Some(seq) {
@@ -1015,6 +1094,7 @@ fn publish_one(
             Action::AcceptedHeld { latest_moved: true },
             &coverage,
             [0; 3],
+            fetch::FetchReport::default(),
         ));
     }
 
@@ -1034,6 +1114,7 @@ fn publish_one(
             Action::FinishedTip,
             &coverage,
             [0; 3],
+            fetch::FetchReport::default(),
         ));
     }
 
@@ -1050,7 +1131,7 @@ fn publish_one(
             }
         }
     }
-    let extra = supply(set, &bodies)?;
+    let (extra, fetch_report) = supply(set, &bodies)?;
     for kind in Kind::ALL {
         for (hash, body) in extra.of(kind) {
             if !bodies.of(kind).contains_key(hash) {
@@ -1081,6 +1162,7 @@ fn publish_one(
         Action::Published,
         &sealed.coverage,
         carried,
+        fetch_report,
     ))
 }
 
@@ -1395,10 +1477,39 @@ mod tests {
             },
             dreps: KindReport::default(),
             proposals: KindReport::default(),
+            fetch: fetch::FetchReport::default(),
         });
         assert_eq!(
             summary.summary_line(),
             "anchors: 1 sequence published (epoch-5: pools 2/3 [1 carried], dreps 0/0 [0 carried], proposals 0/0 [0 carried]), 1 failure (last: registry refused 403)"
+        );
+
+        let mut with_fetch = RunSummary::default();
+        with_fetch.record_published(SequenceReport {
+            sequence: 6,
+            action: Action::Published,
+            pools: KindReport {
+                expected: 5,
+                present: 2,
+                carried_over: 1,
+            },
+            dreps: KindReport::default(),
+            proposals: KindReport::default(),
+            fetch: fetch::FetchReport {
+                fetched: 1,
+                failures: fetch::FailureCounts {
+                    connection: 1,
+                    http_status: 2,
+                    hash_mismatch: 1,
+                    size: 1,
+                    refused_address: 1,
+                },
+                deadline_reached: true,
+            },
+        });
+        assert_eq!(
+            with_fetch.summary_line(),
+            "anchors: 1 sequence published (epoch-6: pools 2/5 [1 carried], dreps 0/0 [0 carried], proposals 0/0 [0 carried]), 0 failures, fetch: 1 fetched, failures: connection=1 http_status=2 hash_mismatch=1 size=1 refused_address=1, deadline reached"
         );
     }
 }

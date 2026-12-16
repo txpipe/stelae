@@ -15,12 +15,48 @@ use dolos_core::{
 use dolos_mithril::MithrilSource;
 use serde::{Deserialize, Serialize};
 
+/// Default per-run deadline for fetching missing anchor bodies (30 minutes).
+pub const DEFAULT_ANCHORS_FETCH_DEADLINE_SECS: u64 = 1800;
+
+/// Default `User-Agent` header sent when fetching off-chain anchor bodies.
+pub const DEFAULT_ANCHORS_FETCH_USER_AGENT: &str = "stelae-publisher";
+
+/// Default IPFS HTTP gateways used to resolve `ipfs://` and gateway anchor
+/// URLs, matching Dolos's defaults.
+pub fn default_anchors_fetch_gateways() -> Vec<String> {
+    vec![
+        "https://ipfs.io".to_owned(),
+        "https://gateway.pinata.cloud".to_owned(),
+    ]
+}
+
+/// Off-chain anchor fetcher settings, under `[anchors.fetch]` in the
+/// publisher's configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnchorsFetchConfig {
+    pub gateways: Vec<String>,
+    pub user_agent: String,
+    pub deadline_secs: u64,
+}
+
+impl Default for AnchorsFetchConfig {
+    fn default() -> Self {
+        Self {
+            gateways: default_anchors_fetch_gateways(),
+            user_agent: DEFAULT_ANCHORS_FETCH_USER_AGENT.to_owned(),
+            deadline_secs: DEFAULT_ANCHORS_FETCH_DEADLINE_SECS,
+        }
+    }
+}
+
 /// Anchors publication settings, under `[anchors]` in the publisher's
 /// configuration file. Disabled by default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnchorsConfig {
     pub enabled: bool,
+    pub fetch: AnchorsFetchConfig,
 }
 
 /// The Dolos configuration together with publisher-only sections beside it.
@@ -63,6 +99,7 @@ pub fn load_publisher(path: Option<&Path>) -> Result<PublisherConfig, ConfigErro
         .expect("checked above")
         .try_into()
         .map_err(|error| ConfigError::invalid(["anchors"], format!("in `[anchors]`, {error}")))?;
+    validate_anchors_fetch(&anchors.fetch)?;
 
     resolve_relative_genesis_paths(&mut table, target);
     let stripped = toml::to_string(&table)
@@ -80,6 +117,29 @@ pub fn load_publisher(path: Option<&Path>) -> Result<PublisherConfig, ConfigErro
         other => other,
     })?;
     Ok(PublisherConfig { dolos, anchors })
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_anchors_fetch(fetch: &AnchorsFetchConfig) -> Result<(), ConfigError> {
+    if reqwest::header::HeaderValue::from_str(&fetch.user_agent).is_err() {
+        return Err(ConfigError::invalid(
+            ["anchors.fetch.user_agent"],
+            "must be a valid HTTP header value",
+        ));
+    }
+    for gateway in &fetch.gateways {
+        let parsed = reqwest::Url::parse(gateway).ok();
+        let valid = parsed.as_ref().is_some_and(|url| {
+            (url.scheme() == "http" || url.scheme() == "https") && url.host().is_some()
+        });
+        if !valid {
+            return Err(ConfigError::invalid(
+                ["anchors.fetch.gateways"],
+                format!("gateway {gateway:?} must be an http or https URL with a host"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -419,5 +479,72 @@ mod tests {
         assert!(loaded.anchors.enabled);
         let genesis_cfg = &loaded.dolos.chain.cardano.as_ref().unwrap().genesis;
         assert_eq!(genesis_cfg.shelley_path, dir.path().join("shelley.json"));
+    }
+
+    #[test]
+    fn anchors_fetch_config_defaults_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dolos.toml");
+        let base = "compatibility = \"v2-beta.1\"\n[chain]\nprotocol = \"cardano\"\nnetwork = \"preview\"\n";
+
+        std::fs::write(&path, format!("{base}\n[anchors]\nenabled = true\n")).unwrap();
+        let loaded = load_publisher(Some(&path)).unwrap();
+        assert_eq!(
+            loaded.anchors.fetch.gateways,
+            default_anchors_fetch_gateways()
+        );
+        assert_eq!(
+            loaded.anchors.fetch.user_agent,
+            DEFAULT_ANCHORS_FETCH_USER_AGENT
+        );
+        assert_eq!(
+            loaded.anchors.fetch.deadline_secs,
+            DEFAULT_ANCHORS_FETCH_DEADLINE_SECS
+        );
+
+        std::fs::write(
+            &path,
+            format!(
+                "{base}\n[anchors]\nenabled = true\n[anchors.fetch]\n\
+                 gateways = [\"https://gw1.example\", \"http://gw2.example:8080\"]\n\
+                 user_agent = \"custom-agent/1.0\"\n\
+                 deadline_secs = 900\n"
+            ),
+        )
+        .unwrap();
+        let custom = load_publisher(Some(&path)).unwrap();
+        assert_eq!(
+            custom.anchors.fetch.gateways,
+            vec!["https://gw1.example", "http://gw2.example:8080"]
+        );
+        assert_eq!(custom.anchors.fetch.user_agent, "custom-agent/1.0");
+        assert_eq!(custom.anchors.fetch.deadline_secs, 900);
+
+        // Explicit empty gateways disables IPFS resolution.
+        std::fs::write(
+            &path,
+            format!("{base}\n[anchors]\nenabled = true\n[anchors.fetch]\ngateways = []\n"),
+        )
+        .unwrap();
+        let empty = load_publisher(Some(&path)).unwrap();
+        assert!(empty.anchors.fetch.gateways.is_empty());
+
+        // Unknown field under [anchors.fetch] is refused.
+        std::fs::write(
+            &path,
+            format!("{base}\n[anchors.fetch]\nunknown_key = true\n"),
+        )
+        .unwrap();
+        assert!(load_publisher(Some(&path)).is_err());
+
+        // Invalid gateway URL or invalid header value for user_agent is refused.
+        for bad in [
+            "[anchors.fetch]\ngateways = [\"ftp://gw.example\"]\n",
+            "[anchors.fetch]\ngateways = [\"not a url\"]\n",
+            "[anchors.fetch]\nuser_agent = \"bad\\r\\nagent\"\n",
+        ] {
+            std::fs::write(&path, format!("{base}\n{bad}")).unwrap();
+            assert!(load_publisher(Some(&path)).is_err(), "{bad}");
+        }
     }
 }

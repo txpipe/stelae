@@ -764,6 +764,7 @@ impl backfill::Publish for Repository {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        _fetcher: &stelae_cardano::anchors::fetch::Fetcher,
     ) -> Result<stelae_cardano::anchors::DrainReport, backfill::Error> {
         let remaining = self.anchors_fail_calls.get();
         if remaining > 0 {
@@ -844,8 +845,9 @@ impl backfill::Publish for Around<'_> {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        fetcher: &stelae_cardano::anchors::fetch::Fetcher,
     ) -> Result<stelae_cardano::anchors::DrainReport, backfill::Error> {
-        self.inner.anchors(work_dir, max_sequence)
+        self.inner.anchors(work_dir, max_sequence, fetcher)
     }
 
     fn anchors_latest(&self) -> Result<Option<u64>, backfill::Error> {
@@ -1031,6 +1033,7 @@ impl<'a> Rig<'a> {
             },
             anchors: stelae_cardano::config::AnchorsConfig {
                 enabled: calls.anchors_enabled.get(),
+                ..Default::default()
             },
         };
         match drain || limits.is_one() {

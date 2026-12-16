@@ -774,7 +774,10 @@ fn anchors_publishes_two_consecutive_boundaries_on_directory() {
     let node = Node::new();
     let (genesis, first) = node.replay_to_the_first_boundary();
     let root = node.path().join("root");
-    let enabled = stelae_cardano::config::AnchorsConfig { enabled: true };
+    let enabled = stelae_cardano::config::AnchorsConfig {
+        enabled: true,
+        ..Default::default()
+    };
 
     // Default config leaves anchors off.
     let disabled_root = node.path().join("disabled-root");
@@ -1320,7 +1323,10 @@ fn backfill_with_anchors_enabled_publishes_to_registry_over_two_boundaries() {
             genesis_vkey: String::new(),
         },
         limits: batch::Limits::ONE,
-        anchors: stelae_cardano::config::AnchorsConfig { enabled: true },
+        anchors: stelae_cardano::config::AnchorsConfig {
+            enabled: true,
+            ..Default::default()
+        },
     };
     #[derive(Default)]
     struct Seen {
@@ -1383,6 +1389,7 @@ fn anchors_captures_onchain_pool_anchor_from_dolos_state() {
     use stelae_anchors::{validate, AnchorsProfile, Expected};
     use stelae_cardano::{anchors, config::AnchorsConfig, publisher::publish_once_with};
 
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let anchor_hash = [0x42u8; 32];
     let anchor_url = "https://pool.example/meta.json".to_owned();
     let per_epoch = Chain::blocks_per_epoch();
@@ -1445,7 +1452,10 @@ fn anchors_captures_onchain_pool_anchor_from_dolos_state() {
     let root = node.path().join("root");
     publish_once_with(
         &node.config,
-        &AnchorsConfig { enabled: true },
+        &AnchorsConfig {
+            enabled: true,
+            ..Default::default()
+        },
         &chain.genesis,
         Selection::default(),
         Destination::Directory {
@@ -1844,8 +1854,14 @@ fn anchors_publish_recovers_missing_cut_on_rerun_and_continues_lineage() {
         concurrency: None,
         require_new: false,
     };
-    let on = AnchorsConfig { enabled: true };
-    let off = AnchorsConfig { enabled: false };
+    let on = AnchorsConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let off = AnchorsConfig {
+        enabled: false,
+        ..Default::default()
+    };
 
     let advance_to = |target: u64| {
         let mut session = dolos::engine::BulkReplaySession::open(
@@ -2072,7 +2088,10 @@ fn anchors_restored_node_captures_held_cut_and_backfills_linked_lineage() {
                 genesis_vkey: String::new(),
             },
             limits,
-            anchors: AnchorsConfig { enabled },
+            anchors: AnchorsConfig {
+                enabled,
+                ..Default::default()
+            },
         };
 
         // Publish Dolos and anchors 1.
@@ -2240,7 +2259,10 @@ fn anchors_directory_and_other_registry_do_not_consume_pending_sets() {
     let dir_x = node.path().join("dir-x");
     publish_once_with(
         &node.config,
-        &AnchorsConfig { enabled: true },
+        &AnchorsConfig {
+            enabled: true,
+            ..Default::default()
+        },
         &genesis,
         Selection::default(),
         Destination::Directory {
@@ -2472,8 +2494,14 @@ fn anchors_publish_refuses_held_capture_when_stores_are_past_the_cut() {
         concurrency: None,
         require_new: false,
     };
-    let on = AnchorsConfig { enabled: true };
-    let off = AnchorsConfig { enabled: false };
+    let on = AnchorsConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let off = AnchorsConfig {
+        enabled: false,
+        ..Default::default()
+    };
 
     let advance_to = |target: u64| {
         let mut session = dolos::engine::BulkReplaySession::open(
@@ -2674,7 +2702,10 @@ fn anchors_backfill_refuses_held_capture_when_stores_are_past_the_cut() {
                 genesis_vkey: String::new(),
             },
             limits,
-            anchors: AnchorsConfig { enabled },
+            anchors: AnchorsConfig {
+                enabled,
+                ..Default::default()
+            },
         };
 
         // Publish Dolos and anchors 1.
@@ -2767,4 +2798,557 @@ fn anchors_backfill_refuses_held_capture_when_stores_are_past_the_cut() {
         expected_1.pools.insert(hash_1);
         assert!(validate(&latest, &expected_1).unwrap().is_valid());
     }
+}
+
+struct LocalAnchorFixture {
+    addr: std::net::SocketAddr,
+    hits: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    shutdown: tokio_util::sync::CancellationToken,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LocalAnchorFixture {
+    fn start<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Vec<u8>> + Send + 'static,
+    {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = std_listener.local_addr().unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let hits: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let hits_bg = hits.clone();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let handler = Arc::new(handler);
+
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).unwrap();
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else { break };
+                            let hits = hits_bg.clone();
+                            let handler = handler.clone();
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 4096];
+                                let n = match stream.read(&mut buf).await {
+                                    Ok(n) if n > 0 => n,
+                                    _ => return,
+                                };
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let path = req
+                                    .lines()
+                                    .next()
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .unwrap_or("/")
+                                    .to_owned();
+                                *hits.lock().unwrap().entry(path.clone()).or_insert(0) += 1;
+                                let resp = handler(path).await;
+                                let _ = stream.write_all(&resp).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        Self {
+            addr,
+            hits,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn hit_count(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+}
+
+impl Drop for LocalAnchorFixture {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn fixture_http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn anchors_publish_fetches_from_fixture_reports_causes_and_carries_forward() {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        time::Duration,
+    };
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Kind};
+    use stelae_cardano::{
+        anchors::{
+            captured_path,
+            fetch::{Fetcher, MAX_POOL_BODY_BYTES},
+            publish_pending_fetching, write_captured_set, AnchorsRepo, CapturedSet, RunSummary,
+        },
+        config::AnchorsFetchConfig,
+    };
+
+    let good_pool = br#"{"name":"good-pool"}"#.to_vec();
+    let good_pool_hash = body_hash(&good_pool);
+    let second_pool = br#"{"name":"second-pool"}"#.to_vec();
+    let second_pool_hash = body_hash(&second_pool);
+    let wrong_pool_hash = body_hash(b"expected-different");
+    let over_pool = vec![b'x'; MAX_POOL_BODY_BYTES + 1];
+    let over_pool_hash = body_hash(&over_pool);
+    let loop_pool_hash = body_hash(b"redirect-loop");
+    let slow_pool_hash = body_hash(b"slow-host");
+    let refused_pool_hash = body_hash(b"refused-scheme");
+    let good_drep = br#"{"name":"good-drep"}"#.to_vec();
+    let good_drep_hash = body_hash(&good_drep);
+
+    let gp = good_pool.clone();
+    let sp = second_pool.clone();
+    let op = over_pool.clone();
+    let gd = good_drep.clone();
+
+    let fixture = LocalAnchorFixture::start(move |path| {
+        let gp = gp.clone();
+        let sp = sp.clone();
+        let op = op.clone();
+        let gd = gd.clone();
+        async move {
+            match path.as_str() {
+                "/good-pool" => fixture_http("200 OK", "", &gp),
+                "/wrong-pool" => fixture_http("200 OK", "", b"wrong-bytes"),
+                "/a-fail-first" => fixture_http("500 Internal Server Error", "", b"boom"),
+                "/b-second-ok" => fixture_http("200 OK", "", &sp),
+                "/oversize" => fixture_http("200 OK", "", &op),
+                "/loop-a" => fixture_http("302 Found", "Location: /loop-b\r\n", b""),
+                "/loop-b" => fixture_http("302 Found", "Location: /loop-a\r\n", b""),
+                "/slow" => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    fixture_http("200 OK", "", b"slow-host")
+                }
+                "/ipfs/QmFixtureDrep" => fixture_http("200 OK", "", &gd),
+                _ => fixture_http("404 Not Found", "", b""),
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let repo_dir = tmp.path().join("anchors");
+    let repo = AnchorsRepo::open_directory(&repo_dir).unwrap();
+
+    let make_set = |sequence: u64| CapturedSet {
+        network_magic: 2,
+        sequence,
+        pools: BTreeMap::from([
+            (good_pool_hash, BTreeSet::from([fixture.url("/good-pool")])),
+            (
+                wrong_pool_hash,
+                BTreeSet::from([fixture.url("/wrong-pool")]),
+            ),
+            (
+                second_pool_hash,
+                BTreeSet::from([fixture.url("/a-fail-first"), fixture.url("/b-second-ok")]),
+            ),
+            (over_pool_hash, BTreeSet::from([fixture.url("/oversize")])),
+            (loop_pool_hash, BTreeSet::from([fixture.url("/loop-a")])),
+            (slow_pool_hash, BTreeSet::from([fixture.url("/slow")])),
+            (
+                refused_pool_hash,
+                BTreeSet::from(["file:///etc/passwd".to_owned()]),
+            ),
+        ]),
+        dreps: BTreeMap::from([(
+            good_drep_hash,
+            BTreeSet::from(["ipfs://QmFixtureDrep".to_owned()]),
+        )]),
+        proposals: BTreeMap::new(),
+    };
+
+    let fetch_cfg = AnchorsFetchConfig {
+        gateways: vec![fixture.url("")],
+        ..Default::default()
+    };
+
+    // Publish epoch-1 against the fixture.
+    let set_1 = make_set(1);
+    write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
+    let fetcher_1 = Fetcher::new(fetch_cfg.clone())
+        .allow_private_addresses()
+        .with_request_timeout(Duration::from_millis(150));
+    let report_1 = publish_pending_fetching(&repo, &work, &fetcher_1).unwrap();
+    assert_eq!(report_1.sequences.len(), 1);
+    let seq_1 = report_1.sequences[0];
+    assert_eq!(seq_1.pools.expected, 7);
+    assert_eq!(seq_1.pools.present, 2);
+    assert_eq!(seq_1.pools.carried_over, 0);
+    assert_eq!(seq_1.dreps.expected, 1);
+    assert_eq!(seq_1.dreps.present, 1);
+    assert_eq!(seq_1.fetch.fetched, 3);
+    assert_eq!(seq_1.fetch.failures.hash_mismatch, 1);
+    assert_eq!(seq_1.fetch.failures.http_status, 1);
+    assert_eq!(seq_1.fetch.failures.size, 1);
+    assert_eq!(seq_1.fetch.failures.connection, 2);
+    assert_eq!(seq_1.fetch.failures.refused_address, 1);
+
+    let mut summary = RunSummary::default();
+    summary.record_published(seq_1);
+    let line = summary.summary_line();
+    assert!(line.contains("connection=2"), "{line}");
+    assert!(line.contains("http_status=1"), "{line}");
+    assert!(line.contains("hash_mismatch=1"), "{line}");
+    assert!(line.contains("size=1"), "{line}");
+    assert!(line.contains("refused_address=1"), "{line}");
+
+    let dir = SnapshotDir::open(&repo_dir).unwrap();
+    let snap_1 = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let validated_1 = validate(&snap_1, &set_1.expected()).unwrap();
+    assert!(validated_1.is_valid(), "{validated_1:?}");
+    let held_1 = bodies_of(&snap_1).unwrap();
+    assert_eq!(
+        held_1.get(Kind::Pool, &good_pool_hash),
+        Some(good_pool.as_slice())
+    );
+    assert_eq!(
+        held_1.get(Kind::Pool, &second_pool_hash),
+        Some(second_pool.as_slice())
+    );
+    assert_eq!(
+        held_1.get(Kind::Drep, &good_drep_hash),
+        Some(good_drep.as_slice())
+    );
+    assert_eq!(held_1.len(), 3);
+
+    // Next publish (new Fetcher): good bodies are carried forward without
+    // asking the fixture for their URLs again, while failed URLs are retried.
+    let set_2 = make_set(2);
+    write_captured_set(&captured_path(&work, 2), &set_2).unwrap();
+    let fetcher_2 = Fetcher::new(fetch_cfg)
+        .allow_private_addresses()
+        .with_request_timeout(Duration::from_millis(150));
+    let report_2 = publish_pending_fetching(&repo, &work, &fetcher_2).unwrap();
+    assert_eq!(report_2.sequences.len(), 1);
+    let seq_2 = report_2.sequences[0];
+    assert_eq!(seq_2.pools.present, 2);
+    assert_eq!(seq_2.pools.carried_over, 2);
+    assert_eq!(seq_2.dreps.present, 1);
+    assert_eq!(seq_2.dreps.carried_over, 1);
+    assert_eq!(seq_2.fetch.fetched, 0);
+
+    // Good URLs were NEVER asked a second time.
+    assert_eq!(fixture.hit_count("/good-pool"), 1);
+    assert_eq!(fixture.hit_count("/a-fail-first"), 1);
+    assert_eq!(fixture.hit_count("/b-second-ok"), 1);
+    assert_eq!(fixture.hit_count("/ipfs/QmFixtureDrep"), 1);
+    // Previously failed URLs were retried in the new run.
+    assert_eq!(fixture.hit_count("/wrong-pool"), 2);
+    assert_eq!(fixture.hit_count("/oversize"), 2);
+}
+
+#[test]
+fn anchors_publish_multi_sequence_run_asks_each_failing_url_once_and_honors_deadline() {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+    use stelae_anchors::{body_hash, validate, AnchorsProfile};
+    use stelae_cardano::{
+        anchors::{
+            captured_path, fetch::Fetcher, publish_pending_fetching, write_captured_set,
+            AnchorsRepo, CapturedSet,
+        },
+        config::AnchorsFetchConfig,
+    };
+
+    // Part 1: Multi-sequence drain in one run asks a failing URL only once.
+    let fixture = LocalAnchorFixture::start(|path| async move {
+        match path.as_str() {
+            "/dead" => fixture_http("404 Not Found", "", b"gone"),
+            _ => fixture_http("404 Not Found", "", b""),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work-multi");
+    let repo = AnchorsRepo::open_directory(tmp.path().join("anchors-multi")).unwrap();
+    let dead_hash = [0xaa; 32];
+    for seq in [1u64, 2] {
+        write_captured_set(
+            &captured_path(&work, seq),
+            &CapturedSet {
+                network_magic: 2,
+                sequence: seq,
+                pools: BTreeMap::from([(dead_hash, BTreeSet::from([fixture.url("/dead")]))]),
+                dreps: BTreeMap::new(),
+                proposals: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    }
+    let fetcher = Fetcher::new(AnchorsFetchConfig::default()).allow_private_addresses();
+    let report = publish_pending_fetching(&repo, &work, &fetcher).unwrap();
+    assert_eq!(report.sequences.len(), 2);
+    assert_eq!(fixture.hit_count("/dead"), 1);
+
+    // Part 2: Deadline passing still publishes the sequence with the files
+    // held, and the next run fetches what remained.
+    let fast_body = b"fast-body".to_vec();
+    let fast_hash = body_hash(&fast_body);
+    let slow_body = b"slow-body".to_vec();
+    let slow_hash = body_hash(&slow_body);
+    let slow_mode = Arc::new(AtomicBool::new(true));
+    let slow_mode_bg = slow_mode.clone();
+    let fb = fast_body.clone();
+    let sb = slow_body.clone();
+
+    let deadline_fixture = LocalAnchorFixture::start(move |path| {
+        let slow_mode = slow_mode_bg.clone();
+        let fb = fb.clone();
+        let sb = sb.clone();
+        async move {
+            match path.as_str() {
+                "/fast" => fixture_http("200 OK", "", &fb),
+                "/slow" => {
+                    if slow_mode.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    fixture_http("200 OK", "", &sb)
+                }
+                _ => fixture_http("404 Not Found", "", b""),
+            }
+        }
+    });
+
+    let work_dl = tmp.path().join("work-dl");
+    let repo_dl_dir = tmp.path().join("anchors-dl");
+    let repo_dl = AnchorsRepo::open_directory(&repo_dl_dir).unwrap();
+    let set = |sequence: u64| CapturedSet {
+        network_magic: 2,
+        sequence,
+        pools: BTreeMap::from([
+            (fast_hash, BTreeSet::from([deadline_fixture.url("/fast")])),
+            (slow_hash, BTreeSet::from([deadline_fixture.url("/slow")])),
+        ]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+
+    let set_1 = set(1);
+    write_captured_set(&captured_path(&work_dl, 1), &set_1).unwrap();
+    let short_fetcher = Fetcher::new(AnchorsFetchConfig::default())
+        .allow_private_addresses()
+        .with_deadline(Duration::from_millis(200));
+    let r1 = publish_pending_fetching(&repo_dl, &work_dl, &short_fetcher).unwrap();
+    assert_eq!(r1.sequences.len(), 1);
+    assert!(r1.sequences[0].fetch.deadline_reached);
+    assert_eq!(r1.sequences[0].pools.expected, 2);
+    assert_eq!(r1.sequences[0].pools.present, 1);
+
+    let dir = SnapshotDir::open(&repo_dl_dir).unwrap();
+    assert!(validate(
+        &dir.pull_sequence(&AnchorsProfile, 1).unwrap(),
+        &set_1.expected()
+    )
+    .unwrap()
+    .is_valid());
+
+    // Next epoch's run fetches the remaining file while carrying over `/fast`.
+    slow_mode.store(false, Ordering::SeqCst);
+    let set_2 = set(2);
+    write_captured_set(&captured_path(&work_dl, 2), &set_2).unwrap();
+    let next_fetcher = Fetcher::new(AnchorsFetchConfig::default()).allow_private_addresses();
+    let r2 = publish_pending_fetching(&repo_dl, &work_dl, &next_fetcher).unwrap();
+    assert_eq!(r2.sequences.len(), 1);
+    assert!(!r2.sequences[0].fetch.deadline_reached);
+    assert_eq!(r2.sequences[0].pools.expected, 2);
+    assert_eq!(r2.sequences[0].pools.present, 2);
+    assert_eq!(r2.sequences[0].pools.carried_over, 1);
+    assert_eq!(r2.sequences[0].fetch.fetched, 1);
+    assert_eq!(deadline_fixture.hit_count("/fast"), 1);
+}
+
+#[test]
+fn anchors_publish_once_with_enforces_public_addresses_and_fetches_on_chain_url() {
+    use pallas::{
+        crypto::hash::{Hash, Hasher},
+        ledger::{
+            addresses::Address,
+            primitives::{conway::Certificate, PoolMetadata, RationalNumber, Set, StakeCredential},
+        },
+    };
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Expected, Kind};
+    use stelae_cardano::{
+        anchors::{self, fetch::Fetcher},
+        config::AnchorsConfig,
+        publisher::{publish_once_with, publish_once_with_fetcher},
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let build_shelley_pool = |hash: [u8; 32], url: String| {
+        let per_epoch = Chain::blocks_per_epoch();
+        Chain::shelley(per_epoch + 1, move |config| {
+            let operator: Hash<28> = Hasher::<224>::hash(&[0x21u8, 0x22]);
+            let address = Address::from_bech32(&config.address).unwrap();
+            let (credential, _) =
+                dolos_cardano::pallas_extras::address_as_stake_cred(&address).unwrap();
+            let StakeCredential::AddrKeyhash(owner) = credential else {
+                panic!("synthetic address uses a key credential");
+            };
+            let mut reward_account = vec![0xe0];
+            reward_account.extend_from_slice(owner.as_ref());
+            let mut certs = vec![Vec::new(); per_epoch + 1];
+            certs[0] = vec![vec![
+                Certificate::StakeRegistration(StakeCredential::AddrKeyhash(owner)),
+                Certificate::PoolRegistration {
+                    operator,
+                    vrf_keyhash: Hash::new([9; 32]),
+                    pledge: 0,
+                    cost: 0,
+                    margin: RationalNumber {
+                        numerator: 0,
+                        denominator: 1,
+                    },
+                    reward_account: reward_account.into(),
+                    pool_owners: Set::from(vec![owner]),
+                    relays: Vec::new(),
+                    pool_metadata: Some(PoolMetadata {
+                        url: url.clone(),
+                        hash: hash.to_vec().into(),
+                    }),
+                },
+            ]];
+            config.extra_certs_by_block = certs;
+        })
+    };
+
+    let body = br#"{"name":"on-chain-pool"}"#.to_vec();
+    let hash = body_hash(&body);
+
+    // Part A: Production publish_once_with keeps the public-address check in
+    // place, refusing a loopback on-chain URL without connecting.
+    let forbidden = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    forbidden.set_nonblocking(true).unwrap();
+    let private_url = format!("http://{}/meta.json", forbidden.local_addr().unwrap());
+    let chain_private = build_shelley_pool(hash, private_url);
+    let node_private = chain_private.node();
+    let mut session = dolos::engine::BulkReplaySession::open(
+        &node_private.config,
+        chain_private.genesis.clone(),
+        None,
+    )
+    .unwrap();
+    session.import_blocks(chain_private.blocks.clone()).unwrap();
+    session.finish().unwrap();
+
+    let root_private = node_private.path().join("root-private");
+    let (_, _, summary_private) = publish_once_with(
+        &node_private.config,
+        &AnchorsConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        &chain_private.genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: root_private.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    let summary_private = summary_private.unwrap();
+    assert_eq!(summary_private.sequences.len(), 1);
+    assert_eq!(summary_private.sequences[0].pools.expected, 1);
+    assert_eq!(summary_private.sequences[0].pools.present, 0);
+    assert_eq!(
+        summary_private.sequences[0].fetch.failures.refused_address,
+        1
+    );
+    assert_eq!(
+        forbidden.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    // Part B: With the test-only address hook opened for the local fixture,
+    // publishing fetches the on-chain URL and raises `present` to 1.
+    let body_bg = body.clone();
+    let fixture = LocalAnchorFixture::start(move |path| {
+        let body = body_bg.clone();
+        async move {
+            match path.as_str() {
+                "/meta.json" => fixture_http("200 OK", "", &body),
+                _ => fixture_http("404 Not Found", "", b""),
+            }
+        }
+    });
+    let chain_live = build_shelley_pool(hash, fixture.url("/meta.json"));
+    let node_live = chain_live.node();
+    let mut session =
+        dolos::engine::BulkReplaySession::open(&node_live.config, chain_live.genesis.clone(), None)
+            .unwrap();
+    session.import_blocks(chain_live.blocks.clone()).unwrap();
+    session.finish().unwrap();
+
+    let root_live = node_live.path().join("root-live");
+    let fetcher = Fetcher::new(Default::default()).allow_private_addresses();
+    let (_, _, summary_live) = publish_once_with_fetcher(
+        &node_live.config,
+        true,
+        &fetcher,
+        &chain_live.genesis,
+        Selection::default(),
+        Destination::Directory {
+            path: root_live.clone(),
+            scratch_dir: None,
+        },
+        false,
+        &Observer::silent(),
+    )
+    .unwrap();
+    let summary_live = summary_live.unwrap();
+    assert_eq!(summary_live.sequences.len(), 1);
+    assert_eq!(summary_live.sequences[0].pools.expected, 1);
+    assert_eq!(summary_live.sequences[0].pools.present, 1);
+    assert_eq!(summary_live.sequences[0].fetch.fetched, 1);
+    assert!(summary_live.sequences[0].fetch.failures.is_empty());
+
+    let dir = SnapshotDir::open(root_live.join(anchors::ANCHORS_REPOSITORY)).unwrap();
+    let snap = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let mut expected = Expected::default();
+    expected.pools.insert(hash);
+    assert!(validate(&snap, &expected).unwrap().is_valid());
+    let held = bodies_of(&snap).unwrap();
+    assert_eq!(held.get(Kind::Pool, &hash), Some(body.as_slice()));
 }
