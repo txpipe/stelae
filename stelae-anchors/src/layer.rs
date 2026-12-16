@@ -35,6 +35,7 @@ pub struct AnchorsWriter<S: RecordSink> {
     kind: Kind,
     scope: ShardScope,
     order: OrderCheck,
+    failed: bool,
 }
 
 impl<S: RecordSink> AnchorsWriter<S> {
@@ -51,29 +52,55 @@ impl<S: RecordSink> AnchorsWriter<S> {
             kind,
             scope,
             order: OrderCheck::default(),
+            failed: false,
         })
     }
 
     /// Append the next record in ascending order of hash.
     ///
     /// A record over the profile's ceiling is refused as
-    /// [`stelae::Error::RecordTooLarge`].
+    /// [`stelae::Error::RecordTooLarge`] without poisoning the writer. Any
+    /// other error from the underlying sink marks the writer failed so later
+    /// `push` and `finish` calls cannot close a damaged layer.
     pub fn push(&mut self, record: &AnchorRecord) -> Result<(), Error> {
-        self.scope.check(&record.hash)?;
+        self.push_parts(&record.hash, &record.body)
+    }
+
+    pub(crate) fn push_parts(&mut self, hash: &[u8; 32], body: &[u8]) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::WriterFailed {
+                kind: self.kind,
+                shard: self.scope.shard,
+            });
+        }
+
+        self.scope.check(hash)?;
 
         let mut order = self.order;
-        order.check(&record.hash)?;
-        record.check_body()?;
+        order.check(hash)?;
+        record::check_body(hash, body)?;
 
-        self.sink.write_record(&record::encode(record)?)?;
+        let encoded = record::encode_parts(hash, body)?;
+        if let Err(err) = self.sink.write_record(&encoded) {
+            if !matches!(err, stelae::Error::RecordTooLarge { .. }) {
+                self.failed = true;
+            }
+            return Err(err.into());
+        }
         self.order = order;
 
         Ok(())
     }
 
     /// Close the layer and hand back its descriptor. Refused when nothing was
-    /// written: a shard with no record has no layer.
+    /// written or an earlier sink write failed.
     pub fn finish(self) -> Result<WrittenLayer, Error> {
+        if self.failed {
+            return Err(Error::WriterFailed {
+                kind: self.kind,
+                shard: self.scope.shard,
+            });
+        }
         check_not_empty(self.kind, &self.scope, self.sink.records())?;
 
         Ok(self.sink.finish()?)

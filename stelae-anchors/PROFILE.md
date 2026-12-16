@@ -9,9 +9,8 @@ This document is the profile's normative half; the protocol's is
 [`SPEC.md`](../SPEC.md). Decision 0095 adopted the profile. It is an
 [ecosystem profile](../SPEC.md#vendor-and-ecosystem-profiles): any
 implementation can produce and read it, and no company owns it. The crate
-[`stelae-anchors`](src/lib.rs) implements its records, shards and layers
-against `stelae` and `stelae-driver` alone. It doesn't seal or validate a whole
-snapshot yet.
+[`stelae-anchors`](src/lib.rs) implements its records, shards, layers, snapshot
+sealing and validation against `stelae` and `stelae-driver` alone.
 
 ## Identity
 

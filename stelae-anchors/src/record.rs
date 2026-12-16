@@ -45,7 +45,7 @@ pub fn body_hash(body: &[u8]) -> [u8; 32] {
     Blake2b::<U32>::digest(body).into()
 }
 
-fn check_body(hash: &[u8; 32], body: &[u8]) -> Result<(), Error> {
+pub(crate) fn check_body(hash: &[u8; 32], body: &[u8]) -> Result<(), Error> {
     let found = body_hash(body);
 
     if found != *hash {
@@ -55,10 +55,28 @@ fn check_body(hash: &[u8; 32], body: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Encoded byte length of `[hash: bytes(32), body: bytes]` for a body of
+/// `body_len` bytes, without allocating the record.
+pub(crate) fn encoded_len(body_len: usize) -> usize {
+    let body_head = match body_len as u64 {
+        0..=23 => 1,
+        24..=255 => 2,
+        256..=65_535 => 3,
+        65_536..=4_294_967_295 => 5,
+        _ => 9,
+    };
+    // array(2) + bytes(32) head + 32-byte hash + body head + body.
+    (1usize + 2 + 32 + body_head).saturating_add(body_len)
+}
+
 /// The record's bytes. Encodes what it is given: the writer checks the body.
 pub fn encode(record: &AnchorRecord) -> Result<CanonicalCbor, Error> {
+    encode_parts(&record.hash, &record.body)
+}
+
+pub(crate) fn encode_parts(hash: &[u8; 32], body: &[u8]) -> Result<CanonicalCbor, Error> {
     Ok(frame::encode(|e| {
-        e.array(2)?.bytes(&record.hash)?.bytes(&record.body)?;
+        e.array(2)?.bytes(hash)?.bytes(body)?;
         Ok(())
     })?)
 }
@@ -193,5 +211,17 @@ mod tests {
 
         // A refused hash does not move the mark.
         order.check(&[3; 32]).unwrap();
+    }
+
+    #[test]
+    fn encoded_len_matches_encode_across_cbor_length_boundaries() {
+        for len in [0, 1, 23, 24, 255, 256, 65_535, 65_536] {
+            let rec = AnchorRecord::new([0; 32], vec![0u8; len]);
+            assert_eq!(
+                encoded_len(len),
+                encode(&rec).unwrap().as_bytes().len(),
+                "{len}"
+            );
+        }
     }
 }

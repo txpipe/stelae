@@ -9,6 +9,8 @@
 //! - [`record`] — the record codec, its hash check and its order rule.
 //! - [`scope`] — the shard scope a layer carries, in both of its encodings.
 //! - [`layer`] — writing a layer from records and reading one back.
+//! - [`snapshot`] — sealing an expected set and body set into a snapshot,
+//!   validating a snapshot against an active set, and reading bodies back.
 //!
 //! No layer is ever final, so every layer goes in an inscription's `tip` and
 //! its `diff` is empty.
@@ -16,15 +18,20 @@
 pub mod layer;
 pub mod record;
 pub mod scope;
+pub mod snapshot;
 
 use std::{fmt, str::FromStr};
 
 use serde_json::json;
-use stelae::{inscription::Inscription, Profile};
+use stelae::{inscription::Inscription, Compression, Profile};
 
 pub use layer::{read_layer, write_layer, AnchorsReader, AnchorsWriter};
 pub use record::{body_hash, AnchorRecord, OrderCheck};
 pub use scope::{shard_of, ShardScope};
+pub use snapshot::{
+    bodies_of, expected_digest, parameters, read_parameters, seal, validate, Bodies, Coverage,
+    Expected, KindCoverage, Offending, Report, Sealed, SCHEMA_REVISION,
+};
 
 /// Name of this profile: an ecosystem name, not a vendor's.
 pub const PROFILE_NAME: &str = "cardano.anchors";
@@ -39,14 +46,28 @@ pub const KINDS: [&str; 3] = [
     Kind::Proposal.as_str(),
 ];
 
+/// Compression algorithm the profile publishes under.
+pub const COMPRESSION_ALGO: &str = "zstd";
+
 /// zstd level the profile publishes at, so publishers converge on one blob.
 pub const COMPRESSION_LEVEL: i32 = 9;
+
+/// The compression this profile publishes under.
+pub fn compression() -> Compression {
+    Compression {
+        algo: COMPRESSION_ALGO.to_owned(),
+        level: COMPRESSION_LEVEL as i64,
+    }
+}
 
 /// Errors raised by the profile.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Stelae(#[from] stelae::Error),
+
+    #[error(transparent)]
+    Driver(#[from] stelae_driver::Error),
 
     #[error("malformed anchor record: {0}")]
     MalformedRecord(String),
@@ -67,11 +88,29 @@ pub enum Error {
     #[error("the {kind} layer of shard {shard} holds no record")]
     EmptyLayer { kind: Kind, shard: u8 },
 
+    /// A writer that hit a sink error on an earlier record and cannot continue.
+    #[error("the {kind} layer of shard {shard} failed on an earlier write and cannot continue")]
+    WriterFailed { kind: Kind, shard: u8 },
+
+    /// A layer header whose network magic disagrees with the inscription's
+    /// position.
+    #[error("the {kind} layer of shard {shard} is for network {found}, not {expected}")]
+    NetworkMismatch {
+        kind: Kind,
+        shard: u8,
+        expected: u64,
+        found: u64,
+    },
+
     #[error("malformed anchors scope: {0}")]
     MalformedScope(String),
 
     #[error("the inscription's {field} is not the shape this profile writes: {reason}")]
     MalformedInscription { field: String, reason: String },
+
+    /// A snapshot whose link does not fit where it stands in its lineage.
+    #[error("cannot seal the anchors snapshot at sequence {sequence}: {reason}")]
+    Lineage { sequence: u64, reason: String },
 }
 
 fn describe_order(last: &[u8; 32], hash: &[u8; 32]) -> String {

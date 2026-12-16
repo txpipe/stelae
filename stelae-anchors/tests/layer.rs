@@ -508,3 +508,139 @@ fn the_reader_refuses_a_descriptor_of_another_kind() {
         "{err:?}"
     );
 }
+
+/// A sink that fails one write with an I/O error and records any later calls.
+struct FlakyWriter {
+    fail_on_call: usize,
+}
+
+struct FlakySink {
+    inner: stelae::DiscardingSink,
+    calls: usize,
+    fail_on_call: usize,
+    finished: bool,
+}
+
+impl RecordSink for FlakySink {
+    fn write_record(&mut self, record: &CanonicalCbor) -> Result<(), stelae::Error> {
+        self.calls += 1;
+        if self.calls == self.fail_on_call {
+            return Err(std::io::Error::other("injected sink failure").into());
+        }
+        self.inner.write_record(record)
+    }
+
+    fn records(&self) -> u64 {
+        self.inner.records()
+    }
+
+    fn finish(mut self) -> Result<WrittenLayer, stelae::Error> {
+        self.finished = true;
+        self.inner.finish()
+    }
+}
+
+impl SnapshotWriter for FlakyWriter {
+    type Sink = FlakySink;
+
+    fn layer_sink(
+        &self,
+        profile: &dyn Profile,
+        spec: &LayerSpec,
+        level: i32,
+    ) -> Result<Self::Sink, stelae::Error> {
+        Ok(FlakySink {
+            inner: Discarding.layer_sink(profile, spec, level)?,
+            calls: 0,
+            fail_on_call: self.fail_on_call,
+            finished: false,
+        })
+    }
+
+    fn seal(
+        &self,
+        profile: &dyn Profile,
+        inscription: &Inscription,
+    ) -> Result<stelae::Digest, stelae::Error> {
+        Discarding.seal(profile, inscription)
+    }
+}
+
+/// After a sink I/O error, the writer is poisoned and refuses both further
+/// pushes and `finish`. `RecordTooLarge` does not poison it.
+#[test]
+fn a_sink_error_poisons_the_writer_but_record_too_large_does_not() {
+    let [first, second, third] = <[_; 3]>::try_from(fixture()).unwrap();
+
+    let writer = FlakyWriter { fail_on_call: 2 };
+    let mut layer = AnchorsWriter::open(&writer, Kind::Pool, scope(), COMPRESSION_LEVEL).unwrap();
+    layer.push(&first).unwrap();
+
+    let err = layer.push(&second).unwrap_err();
+    assert!(
+        matches!(err, Error::Stelae(stelae::Error::Io(_))),
+        "{err:?}"
+    );
+
+    let err = layer.push(&third).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::WriterFailed {
+                kind: Kind::Pool,
+                shard: SHARD
+            }
+        ),
+        "{err:?}"
+    );
+
+    let err = layer.finish().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::WriterFailed {
+                kind: Kind::Pool,
+                shard: SHARD
+            }
+        ),
+        "{err:?}"
+    );
+
+    // `RecordTooLarge` rejects before writing bytes, so the writer stays usable.
+    let oversized_body = vec![0u8; DEFAULT_MAX_RECORD - FRAMING + 1];
+    let oversized_hash = body_hash(&oversized_body);
+    let oversized_shard = shard_of(&oversized_hash);
+    let oversized_scope = ShardScope::new(2, oversized_shard);
+    let oversized = AnchorRecord::new(oversized_hash, oversized_body);
+
+    let before = (0u32..)
+        .map(|n| format!(r#"{{"n":{n}}}"#).into_bytes())
+        .map(|b| AnchorRecord::new(body_hash(&b), b))
+        .find(|r| shard_of(&r.hash) == oversized_shard && r.hash < oversized_hash)
+        .unwrap();
+    let after = (0u32..)
+        .map(|n| format!(r#"{{"m":{n}}}"#).into_bytes())
+        .map(|b| AnchorRecord::new(body_hash(&b), b))
+        .find(|r| shard_of(&r.hash) == oversized_shard && r.hash > oversized_hash)
+        .unwrap();
+
+    let mut layer = AnchorsWriter::open(&Discarding, Kind::Pool, oversized_scope, 1).unwrap();
+    layer.push(&before).unwrap();
+    let err = layer.push(&oversized).unwrap_err();
+    assert!(
+        matches!(err, Error::Stelae(stelae::Error::RecordTooLarge { .. })),
+        "{err:?}"
+    );
+    layer.push(&after).unwrap();
+    assert_eq!(
+        layer.finish().unwrap(),
+        write_layer(
+            &Discarding,
+            Kind::Pool,
+            oversized_scope,
+            1,
+            vec![before, after]
+        )
+        .unwrap()
+    );
+}

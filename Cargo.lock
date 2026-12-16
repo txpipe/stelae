@@ -4849,6 +4849,7 @@ dependencies = [
  "hex",
  "minicbor 0.26.5",
  "serde_json",
+ "sha2 0.10.9",
  "stelae",
  "stelae-driver",
  "tempfile",
