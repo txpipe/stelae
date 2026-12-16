@@ -176,6 +176,7 @@ fn publish(
             &chain.genesis,
             &options,
             CancellationToken::new(),
+            &(),
             &Observer::silent(),
         )
     })

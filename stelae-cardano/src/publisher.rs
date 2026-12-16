@@ -392,11 +392,32 @@ impl backfill::Publish for BackfillPublisher<'_> {
         Ok(())
     }
 
-    fn anchors(&self, work_dir: &Path) -> Result<anchors::DrainReport, backfill::Error> {
+    fn anchors(
+        &self,
+        work_dir: &Path,
+        max_sequence: Option<u64>,
+    ) -> Result<anchors::DrainReport, backfill::Error> {
         let repo = open_anchors_registry(self.config, &self.settings, self.observer)
             .map_err(backfill::Error::caller)?;
-        anchors::publish_pending(&repo, work_dir, &mut anchors::no_extra_bodies)
-            .map_err(backfill::Error::caller)
+        anchors::publish_pending_through(
+            &repo,
+            work_dir,
+            max_sequence,
+            &mut anchors::no_extra_bodies,
+        )
+        .map_err(backfill::Error::caller)
+    }
+
+    fn anchors_latest(&self) -> Result<Option<u64>, backfill::Error> {
+        let repo = open_anchors_registry(self.config, &self.settings, self.observer)
+            .map_err(backfill::Error::caller)?;
+        repo.latest_sequence().map_err(backfill::Error::caller)
+    }
+
+    fn anchors_repository(&self) -> Option<String> {
+        anchors_repository(self.settings.repo)
+            .ok()
+            .map(|repo| repo.to_string())
     }
 }
 
@@ -472,7 +493,7 @@ pub fn publish_once(
     dry_run: bool,
     observer: &Observer,
 ) -> Result<(PlanReport, PublishOutcome), Box<dyn std::error::Error + Send + Sync + 'static>> {
-    publish_once_with(
+    let (report, outcome, _) = publish_once_with(
         config,
         &AnchorsConfig::default(),
         genesis,
@@ -480,7 +501,8 @@ pub fn publish_once(
         destination,
         dry_run,
         observer,
-    )
+    )?;
+    Ok((report, outcome))
 }
 
 pub fn publish_once_with(
@@ -491,7 +513,10 @@ pub fn publish_once_with(
     destination: Destination,
     dry_run: bool,
     observer: &Observer,
-) -> Result<(PlanReport, PublishOutcome), Box<dyn std::error::Error + Send + Sync + 'static>> {
+) -> Result<
+    (PlanReport, PublishOutcome, Option<anchors::RunSummary>),
+    Box<dyn std::error::Error + Send + Sync + 'static>,
+> {
     if matches!(destination, Destination::Repository { .. }) && !dry_run {
         batch::refuse_pending(&config.storage.path)?;
     }
@@ -504,32 +529,49 @@ pub fn publish_once_with(
             .selected_plan(u64::from(genesis.network_magic()), selection)?
             .with_scratch(spool);
         let report = PlanReport::read(&plan)?;
-        let outcome = match destination {
+        let (outcome, anchors_summary) = match destination {
             Destination::Directory { path, .. } => {
                 if dry_run {
-                    PublishOutcome::DryRun {
-                        sequence: plan.sequence,
-                    }
+                    (
+                        PublishOutcome::DryRun {
+                            sequence: plan.sequence,
+                        },
+                        None,
+                    )
                 } else {
-                    let inscription = snapshot.publish_directory(&path, &plan, observer)?;
-                    if anchors.enabled {
-                        publish_anchors(
-                            &config.storage.path,
+                    let dir_work = anchors::directory_work_dir(&config.storage.path, &path);
+                    let mut summary = anchors.enabled.then(anchors::RunSummary::default);
+                    if let Some(summary) = summary.as_mut() {
+                        capture_anchors_for_publish(
+                            &snapshot,
+                            &plan,
+                            &dir_work,
                             genesis.network_magic(),
+                            None,
+                            summary,
+                        );
+                    }
+                    let inscription = snapshot.publish_directory(&path, &plan, observer)?;
+                    if let Some(summary) = summary.as_mut() {
+                        drain_anchors_for_publish(
+                            &dir_work,
                             plan.sequence,
-                            Some(&snapshot),
                             || {
                                 anchors::AnchorsRepo::open_directory(
                                     path.join(anchors::ANCHORS_REPOSITORY),
                                 )
                             },
+                            summary,
                         );
                     }
-                    PublishOutcome::Directory {
-                        sequence: plan.sequence,
-                        identity: inscription.digest()?.to_string(),
-                        layers: inscription.layers().count(),
-                    }
+                    (
+                        PublishOutcome::Directory {
+                            sequence: plan.sequence,
+                            identity: inscription.digest()?.to_string(),
+                            layers: inscription.layers().count(),
+                        },
+                        summary,
+                    )
                 }
             }
             Destination::Repository {
@@ -556,16 +598,22 @@ pub fn publish_once_with(
                 let standing = publisher.standing(&plan)?;
                 match Next::read(standing, plan.sequence, require_new)? {
                     Next::Nothing(message) => {
-                        if !dry_run && anchors.enabled {
-                            publish_anchors(
+                        let summary = if !dry_run && anchors.enabled {
+                            let mut summary = anchors::RunSummary::default();
+                            publish_anchors_at_held(
                                 &config.storage.path,
                                 genesis.network_magic(),
-                                plan.sequence,
-                                None,
+                                &plan,
+                                &snapshot,
+                                &repository,
                                 || open_anchors_registry(config, &settings, observer),
+                                &mut summary,
                             );
-                        }
-                        PublishOutcome::Nothing(message)
+                            Some(summary)
+                        } else {
+                            None
+                        };
+                        (PublishOutcome::Nothing(message), summary)
                     }
                     next @ (Next::First | Next::After { .. }) => {
                         refuse_lost_history(&next, dry_run, &config.storage.path, plan.sequence)?;
@@ -573,33 +621,67 @@ pub fn publish_once_with(
                         publisher.preflight()?;
                         if dry_run {
                             let _preview = publisher.preview(&plan, &snapshot)?;
-                            PublishOutcome::DryRun {
-                                sequence: plan.sequence,
-                            }
+                            (
+                                PublishOutcome::DryRun {
+                                    sequence: plan.sequence,
+                                },
+                                None,
+                            )
                         } else {
+                            let mut summary = anchors.enabled.then(anchors::RunSummary::default);
+                            if let Some(summary) = summary.as_mut() {
+                                match anchors_repository(&repository) {
+                                    Ok(anchors_repo) => {
+                                        let repo_name = anchors_repo.to_string();
+                                        capture_anchors_for_publish(
+                                            &snapshot,
+                                            &plan,
+                                            &config.storage.path,
+                                            genesis.network_magic(),
+                                            Some(&repo_name),
+                                            summary,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        summary.record_failure(error.to_string());
+                                        tracing::warn!(
+                                            sequence = plan.sequence,
+                                            failures = summary.failures,
+                                            error = %error,
+                                            "anchors capture failed"
+                                        );
+                                    }
+                                }
+                            }
                             let published = publisher.publish(&plan, &snapshot, observer)?;
-                            if anchors.enabled {
-                                publish_anchors(
+                            if let Some(summary) = summary.as_mut() {
+                                drain_anchors_for_publish(
                                     &config.storage.path,
-                                    genesis.network_magic(),
                                     plan.sequence,
-                                    Some(&snapshot),
                                     || open_anchors_registry(config, &settings, observer),
+                                    summary,
                                 );
                             }
-                            PublishOutcome::Repository {
-                                sequence: plan.sequence,
-                                identity: published.identity.to_string(),
-                                built: published.layers_built,
-                                reused: published.layers_reused,
-                                transfer: published.transfer,
-                            }
+                            (
+                                PublishOutcome::Repository {
+                                    sequence: plan.sequence,
+                                    identity: published.identity.to_string(),
+                                    built: published.layers_built,
+                                    reused: published.layers_reused,
+                                    transfer: published.transfer,
+                                },
+                                summary,
+                            )
                         }
                     }
                 }
             }
         };
-        Ok::<_, Box<dyn std::error::Error + Send + Sync + 'static>>((report, outcome))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync + 'static>>((
+            report,
+            outcome,
+            anchors_summary,
+        ))
     })();
     let finish = workspace
         .finish()
@@ -629,25 +711,118 @@ fn open_anchors_registry(
     )
 }
 
-fn publish_anchors(
+fn capture_anchors_for_publish(
+    source: &dyn SnapshotSource,
+    plan: &Plan,
     work_dir: &Path,
     network_magic: u32,
-    sequence: u64,
-    source: Option<&dyn SnapshotSource>,
-    open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
+    repository: Option<&str>,
+    summary: &mut anchors::RunSummary,
 ) {
-    let mut failures = 0u64;
-    if let Some(source) = source {
-        if let Err(error) = anchors::capture(source, work_dir, network_magic, sequence) {
-            failures += 1;
-            tracing::warn!(sequence, failures, error = %error, "anchors capture failed");
-        }
+    if let Err(error) =
+        anchors::capture_at_boundary(source, plan, work_dir, network_magic, repository)
+    {
+        summary.record_failure(error.to_string());
+        tracing::warn!(
+            sequence = plan.sequence,
+            failures = summary.failures,
+            error = %error,
+            "anchors capture failed"
+        );
     }
+}
+
+fn drain_anchors_for_publish(
+    work_dir: &Path,
+    sequence: u64,
+    open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
+    summary: &mut anchors::RunSummary,
+) {
     let res = open_repo()
         .and_then(|repo| anchors::publish_pending(&repo, work_dir, &mut anchors::no_extra_bodies));
-    if let Err(error) = res {
-        failures += 1;
-        tracing::warn!(sequence, failures, error = %error, "anchors publish failed");
+    match res {
+        Ok(report) => {
+            for seq_report in report.sequences {
+                summary.record_published(seq_report);
+            }
+        }
+        Err(error) => {
+            summary.record_failure(error.to_string());
+            tracing::warn!(
+                sequence,
+                failures = summary.failures,
+                error = %error,
+                "anchors publish failed"
+            );
+        }
+    }
+}
+
+fn publish_anchors_at_held(
+    work_dir: &Path,
+    network_magic: u32,
+    plan: &Plan,
+    source: &dyn SnapshotSource,
+    network_root: &Repository,
+    open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
+    summary: &mut anchors::RunSummary,
+) {
+    let sequence = plan.sequence;
+    match open_repo() {
+        Ok(repo) => {
+            let repo_name = repo.name();
+            let already_captured = anchors::captured_path(work_dir, sequence).exists();
+            let needs_capture = !already_captured
+                && !matches!(repo.latest_sequence(), Ok(Some(latest)) if latest >= sequence);
+            if needs_capture {
+                capture_anchors_for_publish(
+                    source,
+                    plan,
+                    work_dir,
+                    network_magic,
+                    Some(&repo_name),
+                    summary,
+                );
+            }
+            match anchors::publish_pending(&repo, work_dir, &mut anchors::no_extra_bodies) {
+                Ok(report) => {
+                    for seq_report in report.sequences {
+                        summary.record_published(seq_report);
+                    }
+                }
+                Err(error) => {
+                    summary.record_failure(error.to_string());
+                    tracing::warn!(
+                        sequence,
+                        failures = summary.failures,
+                        error = %error,
+                        "anchors publish failed"
+                    );
+                }
+            }
+        }
+        Err(open_err) => {
+            if !anchors::captured_path(work_dir, sequence).exists() {
+                if let Ok(anchors_repo) = anchors_repository(network_root) {
+                    let repo_name = anchors_repo.to_string();
+                    capture_anchors_for_publish(
+                        source,
+                        plan,
+                        work_dir,
+                        network_magic,
+                        Some(&repo_name),
+                        summary,
+                    );
+                }
+            }
+            summary.record_failure(open_err.to_string());
+            tracing::warn!(
+                sequence,
+                failures = summary.failures,
+                error = %open_err,
+                "anchors publish failed"
+            );
+        }
     }
 }
 

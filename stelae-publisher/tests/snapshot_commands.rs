@@ -1174,6 +1174,7 @@ fn publish_to_directory_writes_validating_anchors_when_enabled() {
         .unwrap();
     assert_eq!(code(&out), 0, "{}", stderr_words(&out));
     assert!(!disabled_root.join("anchors").exists());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("anchors:"));
 
     // Enabled in config: two consecutive preview boundaries produce validating
     // epoch-1 and epoch-2 snapshots in `<root>/anchors`.
@@ -1188,6 +1189,12 @@ fn publish_to_directory_writes_validating_anchors_when_enabled() {
         .output()
         .unwrap();
     assert_eq!(code(&out_1), 0, "{}", stderr_words(&out_1));
+    let stdout_1 = String::from_utf8_lossy(&out_1.stdout);
+    assert!(
+        stdout_1.contains("anchors: 1 sequence published (epoch-1:")
+            && stdout_1.contains("0 failures"),
+        "{stdout_1}"
+    );
 
     node.replay_to_the_second_boundary(&genesis, &first);
     let out_2 = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
@@ -1198,6 +1205,12 @@ fn publish_to_directory_writes_validating_anchors_when_enabled() {
         .output()
         .unwrap();
     assert_eq!(code(&out_2), 0, "{}", stderr_words(&out_2));
+    let stdout_2 = String::from_utf8_lossy(&out_2.stdout);
+    assert!(
+        stdout_2.contains("anchors: 1 sequence published (epoch-2:")
+            && stdout_2.contains("0 failures"),
+        "{stdout_2}"
+    );
 
     let dir = SnapshotDir::open(root.join("anchors")).unwrap();
     let snap_1 = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
@@ -1220,5 +1233,97 @@ fn publish_to_directory_writes_validating_anchors_when_enabled() {
             .unwrap()
             .sequence,
         2
+    );
+}
+
+#[test]
+fn publish_backfill_and_run_print_anchors_failure_summary_and_exit_zero() {
+    use stelae_cardano::testing::loopback::Verdict;
+
+    let mut fixture = Fixture::published();
+    fixture.node.anchors.enabled = true;
+    let config = fixture.node.write_config();
+
+    let registry = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(registry.path()).unwrap();
+    let repo = loopback.repository("cardano/test");
+    seed_first_blocks(&fixture, &loopback, "cardano/test");
+    loopback.rule(|seen| {
+        if seen.path.contains("/anchors/") {
+            Verdict::Refuse(403)
+        } else {
+            Verdict::Proceed
+        }
+    });
+
+    // `publish --repo` exits 0 and prints the anchors failure summary on stdout.
+    let published = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&config)
+        .args(["publish", "--repo", &repo, "--insecure"])
+        .env_remove("DOLOS_STELAE_USER")
+        .env_remove("DOLOS_STELAE_PASSWORD")
+        .env_remove("DOLOS_STELAE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(code(&published), 0, "{}", stderr_words(&published));
+    let pub_stdout = String::from_utf8_lossy(&published.stdout);
+    assert!(pub_stdout.contains("wrote sequence 1:"), "{pub_stdout}");
+    assert!(
+        pub_stdout.contains("anchors: 0 sequences published, 1 failure (last:"),
+        "{pub_stdout}"
+    );
+
+    // `backfill` on the same cut (Dolos already held, anchors still failing)
+    // exits 0 and prints the anchors failure summary on stdout.
+    let backfilled = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "backfill",
+            "--repo",
+            &repo,
+            "--insecure",
+            "--until-epoch",
+            "1",
+            "--skip-validation",
+        ])
+        .env_remove("DOLOS_STELAE_USER")
+        .env_remove("DOLOS_STELAE_PASSWORD")
+        .env_remove("DOLOS_STELAE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(code(&backfilled), 0, "{}", stderr_words(&backfilled));
+    let bf_stdout = String::from_utf8_lossy(&backfilled.stdout);
+    assert!(bf_stdout.contains("sequence 1 published"), "{bf_stdout}");
+    assert!(
+        bf_stdout.contains("anchors: 0 sequences published, 1 failure (last:"),
+        "{bf_stdout}"
+    );
+
+    // `run` prints the same anchors failure summary on stdout and exits 0.
+    let ran = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "run",
+            "--repo",
+            &repo,
+            "--insecure",
+            "--until-epoch",
+            "1",
+            "--skip-validation",
+        ])
+        .env_remove("DOLOS_STELAE_USER")
+        .env_remove("DOLOS_STELAE_PASSWORD")
+        .env_remove("DOLOS_STELAE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(code(&ran), 0, "{}", stderr_words(&ran));
+    let run_stdout = String::from_utf8_lossy(&ran.stdout);
+    assert!(run_stdout.contains("sequence 1 published"), "{run_stdout}");
+    assert!(
+        run_stdout.contains("anchors: 0 sequences published, 1 failure (last:"),
+        "{run_stdout}"
     );
 }

@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     io::Write as _,
     num::{NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
@@ -15,7 +16,7 @@ use stelae::{
     Digest,
 };
 use stelae_cardano::{
-    backfill,
+    anchors, backfill,
     batch::Limits,
     config, freshness, initialize,
     publisher::{self, Destination, PublishOutcome},
@@ -669,14 +670,35 @@ fn run_initialize(
     Ok(())
 }
 
+#[derive(Default)]
+struct AnchorsTracker(RefCell<anchors::RunSummary>);
+
+impl backfill::Replay for AnchorsTracker {
+    fn anchors_published(&self, report: &anchors::SequenceReport) {
+        self.0.borrow_mut().record_published(*report);
+    }
+
+    fn anchors_failed(&self, _failures: u64, error: &str) {
+        self.0.borrow_mut().record_failure(error);
+    }
+}
+
 fn run_backfill(
     config: &RootConfig,
     genesis: &Genesis,
     options: &backfill::Options,
     observer: &Observer,
 ) -> miette::Result<()> {
-    match backfill::run(config, genesis, options, spawn_exit_watcher()?, observer)
-        .into_diagnostic()?
+    let tracker = AnchorsTracker::default();
+    match backfill::run(
+        config,
+        genesis,
+        options,
+        spawn_exit_watcher()?,
+        &tracker,
+        observer,
+    )
+    .into_diagnostic()?
     {
         backfill::Outcome::UntilEpoch { sequence } => println!("sequence {sequence} published"),
         backfill::Outcome::UpToDate => println!("repository is up to date with Mithril"),
@@ -685,6 +707,9 @@ fn run_backfill(
              {:?}",
             frontiers.prepared, frontiers.staged, frontiers.published,
         ),
+    }
+    if options.anchors.enabled {
+        println!("{}", tracker.0.into_inner().summary_line());
     }
     Ok(())
 }
@@ -719,7 +744,7 @@ fn run_publish(
         },
         _ => unreachable!("clap enforces exactly one destination"),
     };
-    let (report, outcome) = publisher::publish_once_with(
+    let (report, outcome, anchors_summary) = publisher::publish_once_with(
         config,
         anchors,
         genesis,
@@ -755,6 +780,9 @@ fn run_publish(
                 transfer.bytes_uploaded, transfer.bytes_skipped, transfer.bytes_reused
             )
         }
+    }
+    if let Some(summary) = anchors_summary {
+        println!("{}", summary.summary_line());
     }
     Ok(())
 }

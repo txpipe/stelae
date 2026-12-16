@@ -15,6 +15,7 @@ use std::{
 };
 
 use dolos_snapshot::{
+    export::Plan,
     registry::{self, Auth, Registry, Repository, Tuning},
     source::{ActiveAnchors, SnapshotSource},
 };
@@ -42,6 +43,8 @@ use crate::batch;
 /// Sub-repository name under a network root for `cardano.anchors`.
 pub const ANCHORS_REPOSITORY: &str = "anchors";
 
+const REPOSITORY_MARKER: &str = ".repository";
+
 /// Directory holding captured active-set files under `work_dir`.
 pub fn captured_dir(work_dir: &Path) -> PathBuf {
     work_dir.join("anchors").join("captured")
@@ -50,6 +53,48 @@ pub fn captured_dir(work_dir: &Path) -> PathBuf {
 /// Path of the captured active-set file for `sequence` under `work_dir`.
 pub fn captured_path(work_dir: &Path, sequence: u64) -> PathBuf {
     captured_dir(work_dir).join(format!("{sequence}.json"))
+}
+
+/// Path of the dot-file tying a work directory's captured sets to one registry
+/// repository.
+pub fn repository_marker_path(work_dir: &Path) -> PathBuf {
+    captured_dir(work_dir).join(REPOSITORY_MARKER)
+}
+
+/// Isolated work directory under `storage_path` for a directory destination,
+/// keyed by the normalized destination path so it never consumes sets captured
+/// for a registry or another directory.
+pub fn directory_work_dir(storage_path: &Path, destination: &Path) -> PathBuf {
+    let normalized = normalize_destination(destination);
+    let key = Digest::compute(normalized.as_os_str().as_encoded_bytes()).to_hex();
+    storage_path.join("anchors").join("directories").join(key)
+}
+
+fn normalize_destination(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut existing = absolute.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return absolute;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return absolute;
+        };
+        existing = parent;
+    }
+    let mut base = fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
 }
 
 /// One epoch cut's exact active anchor set with its on-chain URLs.
@@ -173,6 +218,67 @@ pub struct DrainReport {
     pub sequences: Vec<SequenceReport>,
 }
 
+/// Summary of anchors capture and publish activity across one command run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunSummary {
+    pub sequences: Vec<SequenceReport>,
+    pub failures: u64,
+    pub last_error: Option<String>,
+}
+
+impl RunSummary {
+    pub fn record_published(&mut self, report: SequenceReport) {
+        self.sequences.push(report);
+    }
+
+    pub fn record_failure(&mut self, error: impl Into<String>) {
+        self.failures += 1;
+        self.last_error = Some(error.into());
+    }
+
+    pub fn summary_line(&self) -> String {
+        let n = self.sequences.len();
+        let seq_noun = if n == 1 { "sequence" } else { "sequences" };
+        let fail_noun = if self.failures == 1 {
+            "failure"
+        } else {
+            "failures"
+        };
+        let detail = self.sequences.last().map(|last| {
+            format!(
+                " (epoch-{}: pools {}/{} [{} carried], dreps {}/{} [{} carried], \
+                 proposals {}/{} [{} carried])",
+                last.sequence,
+                last.pools.present,
+                last.pools.expected,
+                last.pools.carried_over,
+                last.dreps.present,
+                last.dreps.expected,
+                last.dreps.carried_over,
+                last.proposals.present,
+                last.proposals.expected,
+                last.proposals.carried_over,
+            )
+        });
+        let last_err = match (&self.last_error, self.failures) {
+            (Some(err), f) if f > 0 => format!(" (last: {err})"),
+            _ => String::new(),
+        };
+        format!(
+            "anchors: {n} {seq_noun} published{}, {} {fail_noun}{last_err}",
+            detail.unwrap_or_default(),
+            self.failures,
+        )
+    }
+}
+
+/// Result of checking a boundary before capturing its active anchor set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    Captured(CapturedSet),
+    NotABoundary,
+}
+
 /// Errors raised while capturing, reading, validating or publishing anchors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -247,6 +353,12 @@ pub enum Error {
         sequence: u64,
         #[source]
         source: Box<stelae_anchors::Error>,
+    },
+    #[error("captured anchors sets in {dir} belong to {recorded}, not {target}")]
+    RepositoryMismatch {
+        dir: PathBuf,
+        recorded: String,
+        target: String,
     },
     #[error("anchors repository {repository} at sequence {sequence}: {reason}")]
     Unsupported {
@@ -406,6 +518,58 @@ pub fn list_captured_sets(dir: &Path) -> Result<Vec<(u64, PathBuf)>, Error> {
     Ok(sets)
 }
 
+fn read_repository_marker(path: &Path) -> Result<Option<String>, Error> {
+    match fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(Error::malformed(path, "empty repository marker"))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(path, e)),
+    }
+}
+
+fn write_repository_marker(path: &Path, repository: &str) -> Result<(), Error> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| Error::io(path, e))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".repository.")
+        .tempfile_in(parent)
+        .map_err(|e| Error::io(path, e))?;
+    tmp.write_all(repository.as_bytes())
+        .map_err(|e| Error::io(path, e))?;
+    tmp.as_file().sync_all().map_err(|e| Error::io(path, e))?;
+    tmp.persist(path).map_err(|e| Error::io(path, e.error))?;
+    batch::sync_dir(parent).map_err(|e| Error::io(path, e))
+}
+
+/// Tie `work_dir`'s captured-sets directory to `repository`, refusing to
+/// overwrite a different binding while captured sets are still pending.
+pub fn bind_repository(work_dir: &Path, repository: &str) -> Result<(), Error> {
+    let dir = captured_dir(work_dir);
+    let marker = repository_marker_path(work_dir);
+    if let Some(recorded) = read_repository_marker(&marker)? {
+        if recorded == repository {
+            return Ok(());
+        }
+        if !list_captured_sets(&dir)?.is_empty() {
+            return Err(Error::RepositoryMismatch {
+                dir,
+                recorded,
+                target: repository.to_owned(),
+            });
+        }
+    }
+    write_repository_marker(&marker, repository)
+}
+
 /// Read the exact active anchor set from `source` at `sequence` and persist it
 /// to `work_dir/anchors/captured/<sequence>.json`.
 pub fn capture(
@@ -423,6 +587,34 @@ pub fn capture(
     let set = CapturedSet::from_active(network_magic, sequence, active);
     write_captured_set(&captured_path(work_dir, sequence), &set)?;
     Ok(set)
+}
+
+/// Verify `source` stands at `plan`'s epoch cut, bind `work_dir` to
+/// `repository` when given, read `active_anchors`, and persist the set.
+pub fn capture_at_boundary(
+    source: &dyn SnapshotSource,
+    plan: &Plan,
+    work_dir: &Path,
+    network_magic: u32,
+    repository: Option<&str>,
+) -> Result<CaptureOutcome, Error> {
+    match source.boundary(plan) {
+        Ok(_) => {}
+        Err(dolos_snapshot::Error::NotABoundary { .. }) => {
+            return Ok(CaptureOutcome::NotABoundary);
+        }
+        Err(e) => {
+            return Err(Error::Capture {
+                sequence: plan.sequence,
+                source: Box::new(e),
+            });
+        }
+    }
+    if let Some(repo) = repository {
+        bind_repository(work_dir, repo)?;
+    }
+    let set = capture(source, work_dir, network_magic, plan.sequence)?;
+    Ok(CaptureOutcome::Captured(set))
 }
 
 /// Supplies additional bodies (beyond those carried over from `latest`) for a
@@ -471,6 +663,16 @@ impl AnchorsRepo {
             Self::Directory(dir) => dir.root().display().to_string(),
             Self::Registry(reg) => reg.repository().to_string(),
         }
+    }
+
+    pub fn latest_sequence(&self) -> Result<Option<u64>, Error> {
+        let Some(snapshot) = self.latest()? else {
+            return Ok(None);
+        };
+        let inscription = snapshot
+            .read_inscription()
+            .map_err(|e| Error::repo(&self.name(), 0, e))?;
+        Ok(Some(inscription.sequence))
     }
 
     fn latest(&self) -> Result<Option<PulledSnapshot>, Error> {
@@ -674,30 +876,72 @@ pub fn publish_pending(
     work_dir: &Path,
     supply: &mut BodyProvider<'_>,
 ) -> Result<DrainReport, Error> {
-    let pending = list_captured_sets(&captured_dir(work_dir))?;
-    if pending.is_empty() {
+    publish_pending_through(repo, work_dir, None, supply)
+}
+
+/// Publish captured sets under `work_dir/anchors/captured/` in ascending
+/// sequence order up to `max_sequence` (or all when `None`), removing each file
+/// once its sequence is committed.
+pub fn publish_pending_through(
+    repo: &AnchorsRepo,
+    work_dir: &Path,
+    max_sequence: Option<u64>,
+    supply: &mut BodyProvider<'_>,
+) -> Result<DrainReport, Error> {
+    let dir = captured_dir(work_dir);
+    let all_pending = list_captured_sets(&dir)?;
+    if all_pending.is_empty() {
         return Ok(DrainReport::default());
     }
     let repo_name = repo.name();
+    let marker = repository_marker_path(work_dir);
+    if let Some(recorded) = read_repository_marker(&marker)? {
+        if recorded != repo_name {
+            return Err(Error::RepositoryMismatch {
+                dir,
+                recorded,
+                target: repo_name,
+            });
+        }
+    } else if matches!(repo, AnchorsRepo::Registry(_)) {
+        write_repository_marker(&marker, &repo_name)?;
+    }
+
+    let eligible: Vec<(u64, PathBuf)> = all_pending
+        .iter()
+        .filter(|(seq, _)| max_sequence.is_none_or(|max| *seq <= max))
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
+        return Ok(DrainReport::default());
+    }
+
     let mut latest = repo
         .latest()?
         .map(|s| LatestState::from_pulled(s, &repo_name))
         .transpose()?;
 
     let mut report = DrainReport::default();
-    for (file_seq, path) in pending {
-        let set = read_captured_set(&path)?;
-        if set.sequence != file_seq {
+    for (file_seq, path) in &eligible {
+        let set = read_captured_set(path)?;
+        if set.sequence != *file_seq {
             return Err(Error::CapturedSequenceMismatch {
-                path,
-                expected: file_seq,
+                path: path.clone(),
+                expected: *file_seq,
                 found: set.sequence,
             });
         }
         let seq_report = publish_one(repo, &set, &mut latest, supply)?;
-        fs::remove_file(&path).map_err(|e| Error::io(path, e))?;
+        fs::remove_file(path).map_err(|e| Error::io(path, e))?;
         seq_report.log(&repo_name);
         report.sequences.push(seq_report);
+    }
+    if eligible.len() == all_pending.len() {
+        match fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&marker, e)),
+        }
     }
     Ok(report)
 }
@@ -1112,5 +1356,49 @@ mod tests {
             .map(|(s, _)| s)
             .collect();
         assert_eq!(listed, vec![1, 2, 10]);
+    }
+
+    #[test]
+    fn directory_work_dir_is_stable_across_creation_and_isolated_per_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let dest_a = dir.path().join("out-a");
+        let dest_b = dir.path().join("out-b");
+
+        let before = directory_work_dir(&storage, &dest_a);
+        fs::create_dir_all(&dest_a).unwrap();
+        let after = directory_work_dir(&storage, &dest_a);
+        assert_eq!(before, after);
+        assert_ne!(before, directory_work_dir(&storage, &dest_b));
+        assert_ne!(captured_dir(&before), captured_dir(&storage));
+    }
+
+    #[test]
+    fn run_summary_line_formats_published_and_failure_states() {
+        let mut summary = RunSummary::default();
+        assert_eq!(
+            summary.summary_line(),
+            "anchors: 0 sequences published, 0 failures"
+        );
+        summary.record_failure("registry refused 403");
+        assert_eq!(
+            summary.summary_line(),
+            "anchors: 0 sequences published, 1 failure (last: registry refused 403)"
+        );
+        summary.record_published(SequenceReport {
+            sequence: 5,
+            action: Action::Published,
+            pools: KindReport {
+                expected: 3,
+                present: 2,
+                carried_over: 1,
+            },
+            dreps: KindReport::default(),
+            proposals: KindReport::default(),
+        });
+        assert_eq!(
+            summary.summary_line(),
+            "anchors: 1 sequence published (epoch-5: pools 2/3 [1 carried], dreps 0/0 [0 carried], proposals 0/0 [0 carried]), 1 failure (last: registry refused 403)"
+        );
     }
 }
