@@ -968,12 +968,14 @@ fn anchors_accepts_held_valid_tag_and_refuses_invalid_or_gapped_sets() {
         dreps: BTreeMap::new(),
         proposals: BTreeMap::new(),
     };
-    // Seed a valid epoch-1 carrying body_a (different digest than an empty-body seal).
+    // Seed a valid epoch-1 carrying body_a (different digest than an empty-body
+    // seal).
     let mut bodies = Bodies::default();
     bodies.insert(Kind::Pool, hash_a, body_a);
     seal(&dir, 2, 1, None, &set_1.expected(), &bodies).unwrap();
 
-    // Accepting a held valid tag succeeds even though sealing now would carry no bodies.
+    // Accepting a held valid tag succeeds even though sealing now would carry no
+    // bodies.
     let repo = AnchorsRepo::open_directory(&repo_dir).unwrap();
     write_captured_set(&captured_path(&work, 1), &set_1).unwrap();
     let report = publish_pending(&repo, &work, &mut no_extra_bodies).unwrap();
@@ -985,7 +987,8 @@ fn anchors_accepts_held_valid_tag_and_refuses_invalid_or_gapped_sets() {
     );
     assert!(!captured_path(&work, 1).exists());
 
-    // A held tag that does not validate against the captured set is refused, naming it.
+    // A held tag that does not validate against the captured set is refused, naming
+    // it.
     let wrong_set = CapturedSet {
         network_magic: 2,
         sequence: 1,
@@ -1002,8 +1005,8 @@ fn anchors_accepts_held_valid_tag_and_refuses_invalid_or_gapped_sets() {
     assert!(captured_path(&work, 1).exists());
     std::fs::remove_file(captured_path(&work, 1)).unwrap();
 
-    // A captured set that does not follow repository latest (latest is 1, captured is 3)
-    // refuses by name and publishes nothing.
+    // A captured set that does not follow repository latest (latest is 1, captured
+    // is 3) refuses by name and publishes nothing.
     let set_3 = CapturedSet {
         network_magic: 2,
         sequence: 3,
@@ -1393,7 +1396,8 @@ fn anchors_captures_onchain_pool_anchor_from_dolos_state() {
     session.import_blocks(chain.blocks.clone()).unwrap();
     session.finish().unwrap();
 
-    // Direct capture reads the on-chain pool anchor via SnapshotSource::active_anchors.
+    // Direct capture reads the on-chain pool anchor via
+    // SnapshotSource::active_anchors.
     let ws = ReplayWorkspace::open(&node.config, chain.genesis.clone()).unwrap();
     let captured = anchors::capture(
         &ws.snapshot(),
@@ -1406,7 +1410,8 @@ fn anchors_captures_onchain_pool_anchor_from_dolos_state() {
     assert!(captured.pools.contains_key(&anchor_hash), "{captured:?}");
     assert!(captured.pools[&anchor_hash].contains(&anchor_url));
 
-    // Publishing with anchors enabled produces an epoch-1 snapshot expecting that pool anchor.
+    // Publishing with anchors enabled produces an epoch-1 snapshot expecting that
+    // pool anchor.
     let root = node.path().join("root");
     publish_once_with(
         &node.config,

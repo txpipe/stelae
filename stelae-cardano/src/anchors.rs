@@ -1,10 +1,11 @@
 //! Capturing and publishing `cardano.anchors` snapshots.
 //!
 //! At each epoch cut the publisher reads the active set through
-//! [`SnapshotSource::active_anchors`] and writes `anchors/captured/<sequence>.json`
-//! under its work directory. Publishing drains those files oldest-first into
-//! `cardano/<network>/anchors`, carrying over still-expected bodies from `latest`,
-//! accepting valid held tags, and finishing interrupted `epoch-N.tip` uploads.
+//! [`SnapshotSource::active_anchors`] and writes
+//! `anchors/captured/<sequence>.json` under its work directory. Publishing
+//! drains those files oldest-first into `cardano/<network>/anchors`, carrying
+//! over still-expected bodies from `latest`, accepting valid held tags, and
+//! finishing interrupted `epoch-N.tip` uploads.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -428,12 +429,14 @@ pub fn capture(
 /// sequence being sealed.
 pub type BodyProvider<'a> = dyn FnMut(&CapturedSet, &Bodies) -> Result<Bodies, Error> + 'a;
 
-/// Default provider: supplies no new bodies (only carried-over bodies are sealed).
+/// Default provider: supplies no new bodies (only carried-over bodies are
+/// sealed).
 pub fn no_extra_bodies(_: &CapturedSet, _: &Bodies) -> Result<Bodies, Error> {
     Ok(Bodies::default())
 }
 
-/// An opened `cardano/<network>/anchors` repository (directory layout or OCI registry).
+/// An opened `cardano/<network>/anchors` repository (directory layout or OCI
+/// registry).
 pub enum AnchorsRepo {
     Directory(SnapshotDir),
     Registry(Registry),
