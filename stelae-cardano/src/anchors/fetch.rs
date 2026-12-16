@@ -251,11 +251,44 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateAttempt {
+    Settled,
+    OversizeAt(usize),
+}
+
 struct SessionState {
     attempted_urls: HashSet<String>,
-    attempted_candidates: HashSet<String>,
+    attempted_candidates: HashMap<String, CandidateAttempt>,
     fetched_bodies: HashMap<[u8; 32], Vec<u8>>,
     remaining_budget: Duration,
+}
+
+impl SessionState {
+    fn claim_candidate(&mut self, candidate_key: &str, fetch_limit: usize) -> bool {
+        match self.attempted_candidates.get(candidate_key).copied() {
+            None => {
+                self.attempted_candidates
+                    .insert(candidate_key.to_owned(), CandidateAttempt::Settled);
+                true
+            }
+            Some(CandidateAttempt::OversizeAt(prev_limit)) if fetch_limit > prev_limit => {
+                self.attempted_candidates
+                    .insert(candidate_key.to_owned(), CandidateAttempt::Settled);
+                true
+            }
+            Some(CandidateAttempt::Settled | CandidateAttempt::OversizeAt(_)) => false,
+        }
+    }
+
+    fn record_candidate_oversize(&mut self, candidate_key: &str, fetch_limit: usize) {
+        if fetch_limit < MAX_GOVERNANCE_BODY_BYTES {
+            self.attempted_candidates.insert(
+                candidate_key.to_owned(),
+                CandidateAttempt::OversizeAt(fetch_limit),
+            );
+        }
+    }
 }
 
 /// Run-scoped off-chain anchor fetcher.
@@ -282,7 +315,7 @@ impl Fetcher {
             client: Mutex::new(None),
             session: Arc::new(Mutex::new(SessionState {
                 attempted_urls: HashSet::new(),
-                attempted_candidates: HashSet::new(),
+                attempted_candidates: HashMap::new(),
                 fetched_bodies: HashMap::new(),
                 remaining_budget: budget,
             })),
@@ -411,18 +444,25 @@ impl Fetcher {
         }
 
         let mut expected_by_hash: HashMap<[u8; 32], Vec<Kind>> = HashMap::new();
-        let mut url_max_bytes: HashMap<String, usize> = HashMap::new();
+        let mut candidate_max_bytes: HashMap<String, usize> = HashMap::new();
         for target in &pending {
             let cap = max_bytes(target.kind);
             let kinds = expected_by_hash.entry(target.hash).or_default();
             if !kinds.contains(&target.kind) {
                 kinds.push(target.kind);
             }
-            for url in &target.urls {
-                url_max_bytes
-                    .entry(url.clone())
-                    .and_modify(|c| *c = (*c).max(cap))
-                    .or_insert(cap);
+            for raw_url in &target.urls {
+                if let ResolvedUrl::Candidates { urls, .. } =
+                    resolve_candidates(raw_url, &self.config.gateways)
+                {
+                    for candidate in urls {
+                        let key = candidate_dedup_key(&candidate);
+                        candidate_max_bytes
+                            .entry(key)
+                            .and_modify(|c| *c = (*c).max(cap))
+                            .or_insert(cap);
+                    }
+                }
             }
         }
 
@@ -435,8 +475,8 @@ impl Fetcher {
             host_sems: Mutex::new(HashMap::new()),
             session: self.session.clone(),
             expected_by_hash,
-            url_max_bytes,
-            shared_found: Mutex::new(HashMap::new()),
+            candidate_max_bytes,
+            progress: Mutex::new(FetchProgress::default()),
         });
 
         let start = Instant::now();
@@ -448,6 +488,7 @@ impl Fetcher {
         }
 
         let mut cancelled = false;
+        let mut task_error: Option<tokio::task::JoinError> = None;
         loop {
             let next = match &self.cancel {
                 Some(token) => tokio::select! {
@@ -459,27 +500,11 @@ impl Fetcher {
             };
             match next {
                 None => break,
-                Some(Ok(Some(Ok((kind, hash, body, failures, attempted))))) => {
-                    output.report.failures.merge(failures);
-                    output.attempted_urls.extend(attempted);
-                    if let Some(body) = body {
-                        if let Some(kinds) = ctx.expected_by_hash.get(&hash) {
-                            for &k in kinds {
-                                if body.len() <= max_bytes(k) {
-                                    output.bodies.insert(k, hash, body.clone());
-                                }
-                            }
-                        } else {
-                            output.bodies.insert(kind, hash, body.clone());
-                        }
-                        self.session
-                            .lock()
-                            .expect("session lock")
-                            .fetched_bodies
-                            .insert(hash, body);
-                    }
+                Some(Ok(Some(Ok(())))) => {}
+                Some(Ok(Some(Err(err)))) => {
+                    task_error = Some(err);
+                    break;
                 }
-                Some(Ok(Some(Err(_)))) => {}
                 Some(Ok(None)) => break,
                 Some(Err(_)) => {
                     output.report.deadline_reached = true;
@@ -488,27 +513,45 @@ impl Fetcher {
             }
         }
         tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
+        while let Some(res) = tasks.join_next().await {
+            if let Err(err) = res {
+                if err.is_panic() && task_error.is_none() {
+                    task_error = Some(err);
+                }
+            }
+        }
 
         let elapsed = start.elapsed();
+        let progress = match ctx.progress.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        output.report.failures.merge(progress.failures);
+        output.attempted_urls.extend(progress.attempted_urls);
         {
-            let mut session = self.session.lock().expect("session lock");
+            let mut session = match self.session.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             session.remaining_budget = session.remaining_budget.saturating_sub(elapsed);
-            for (hash, body) in ctx.shared_found.lock().expect("shared_found lock").iter() {
-                session.fetched_bodies.insert(*hash, body.clone());
-                if let Some(kinds) = ctx.expected_by_hash.get(hash) {
+            for (hash, body) in progress.found_bodies {
+                if let Some(kinds) = ctx.expected_by_hash.get(&hash) {
                     for &kind in kinds {
-                        if body.len() <= max_bytes(kind) && output.bodies.get(kind, hash).is_none()
+                        if body.len() <= max_bytes(kind) && output.bodies.get(kind, &hash).is_none()
                         {
-                            output.bodies.insert(kind, *hash, body.clone());
+                            output.bodies.insert(kind, hash, body.clone());
                         }
                     }
                 }
+                session.fetched_bodies.insert(hash, body);
             }
         }
 
         if cancelled {
             return Err(Error::FetchCancelled);
+        }
+        if let Some(err) = task_error {
+            return Err(Error::Fetch(format!("fetch worker task failed: {err}")));
         }
         output.report.fetched = output.bodies.len() as u64;
         Ok(output)
@@ -536,6 +579,13 @@ pub fn missing_targets(set: &CapturedSet, held: &Bodies) -> Vec<Target> {
     .collect()
 }
 
+#[derive(Default)]
+struct FetchProgress {
+    failures: FailureCounts,
+    attempted_urls: Vec<String>,
+    found_bodies: HashMap<[u8; 32], Vec<u8>>,
+}
+
 struct FetchContext {
     client: reqwest::Client,
     gateways: Vec<String>,
@@ -545,18 +595,24 @@ struct FetchContext {
     host_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     session: Arc<Mutex<SessionState>>,
     expected_by_hash: HashMap<[u8; 32], Vec<Kind>>,
-    url_max_bytes: HashMap<String, usize>,
-    shared_found: Mutex<HashMap<[u8; 32], Vec<u8>>>,
+    candidate_max_bytes: HashMap<String, usize>,
+    progress: Mutex<FetchProgress>,
 }
 
-type TargetOutcome = (Kind, [u8; 32], Option<Vec<u8>>, FailureCounts, Vec<String>);
-
-async fn fetch_target(ctx: Arc<FetchContext>, target: Target) -> TargetOutcome {
-    let mut failures = FailureCounts::default();
-    let mut attempted = Vec::new();
+async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
     let kind_limit = max_bytes(target.kind);
 
     for raw_url in &target.urls {
+        {
+            let progress = ctx.progress.lock().expect("progress lock");
+            if progress
+                .found_bodies
+                .get(&target.hash)
+                .is_some_and(|b| b.len() <= kind_limit)
+            {
+                return;
+            }
+        }
         if !ctx
             .session
             .lock()
@@ -566,20 +622,17 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) -> TargetOutcome {
         {
             continue;
         }
-        let fetch_limit = ctx
-            .url_max_bytes
-            .get(raw_url)
-            .copied()
-            .unwrap_or(kind_limit);
         let (urls, report_last) = match resolve_candidates(raw_url, &ctx.gateways) {
             ResolvedUrl::Refused => {
-                failures.record(FailureCause::RefusedAddress);
-                attempted.push(raw_url.clone());
+                let mut progress = ctx.progress.lock().expect("progress lock");
+                progress.failures.record(FailureCause::RefusedAddress);
+                progress.attempted_urls.push(raw_url.clone());
                 continue;
             }
             ResolvedUrl::NoGateways => {
-                failures.record(FailureCause::Connection);
-                attempted.push(raw_url.clone());
+                let mut progress = ctx.progress.lock().expect("progress lock");
+                progress.failures.record(FailureCause::Connection);
+                progress.attempted_urls.push(raw_url.clone());
                 continue;
             }
             ResolvedUrl::Candidates { urls, report_last } => (urls, report_last),
@@ -588,12 +641,17 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) -> TargetOutcome {
         let mut reported = None;
         let mut tried_any = false;
         for candidate in urls {
+            let candidate_key = candidate_dedup_key(&candidate);
+            let fetch_limit = ctx
+                .candidate_max_bytes
+                .get(&candidate_key)
+                .copied()
+                .unwrap_or(kind_limit);
             if !ctx
                 .session
                 .lock()
                 .expect("session lock")
-                .attempted_candidates
-                .insert(candidate.clone())
+                .claim_candidate(&candidate_key, fetch_limit)
             {
                 continue;
             }
@@ -602,48 +660,54 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) -> TargetOutcome {
                 Ok(body) => {
                     let actual = body_hash(&body);
                     if actual == target.hash && body.len() <= kind_limit {
-                        attempted.push(raw_url.clone());
-                        return (target.kind, target.hash, Some(body), failures, attempted);
+                        let mut progress = ctx.progress.lock().expect("progress lock");
+                        progress.found_bodies.entry(actual).or_insert(body);
+                        progress.attempted_urls.push(raw_url.clone());
+                        return;
                     }
-                    if actual == target.hash {
-                        if ctx
-                            .expected_by_hash
-                            .get(&actual)
-                            .is_some_and(|ks| ks.iter().any(|&k| body.len() <= max_bytes(k)))
-                        {
-                            ctx.shared_found
-                                .lock()
-                                .expect("shared_found lock")
-                                .entry(actual)
-                                .or_insert(body);
-                        }
+                    let oversize_for_kind = body.len() > kind_limit;
+                    if ctx
+                        .expected_by_hash
+                        .get(&actual)
+                        .is_some_and(|ks| ks.iter().any(|&k| body.len() <= max_bytes(k)))
+                    {
+                        ctx.progress
+                            .lock()
+                            .expect("progress lock")
+                            .found_bodies
+                            .entry(actual)
+                            .or_insert(body);
+                    }
+                    if oversize_for_kind {
                         FailureCause::Size
                     } else {
-                        if ctx.expected_by_hash.contains_key(&actual) {
-                            ctx.shared_found
-                                .lock()
-                                .expect("shared_found lock")
-                                .entry(actual)
-                                .or_insert(body);
-                        }
                         FailureCause::HashMismatch
                     }
                 }
-                Err(cause) => cause,
+                Err(cause) => {
+                    if cause == FailureCause::Size {
+                        ctx.session
+                            .lock()
+                            .expect("session lock")
+                            .record_candidate_oversize(&candidate_key, fetch_limit);
+                    }
+                    cause
+                }
             };
             if report_last || reported.is_none() {
                 reported = Some(cause);
             }
         }
-        if tried_any {
-            attempted.push(raw_url.clone());
-        }
-        if let Some(cause) = reported {
-            failures.record(cause);
+        if tried_any || reported.is_some() {
+            let mut progress = ctx.progress.lock().expect("progress lock");
+            if tried_any {
+                progress.attempted_urls.push(raw_url.clone());
+            }
+            if let Some(cause) = reported {
+                progress.failures.record(cause);
+            }
         }
     }
-
-    (target.kind, target.hash, None, failures, attempted)
 }
 
 async fn fetch_candidate_url(
@@ -797,6 +861,18 @@ enum ResolvedUrl {
     NoGateways,
 }
 
+fn candidate_dedup_key(candidate: &str) -> String {
+    Url::parse(candidate)
+        .map(String::from)
+        .unwrap_or_else(|_| candidate.to_owned())
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| s.get(prefix.len()..))
+}
+
 fn resolve_candidates(raw_url: &str, gateways: &[String]) -> ResolvedUrl {
     let through = |path: &str| -> Vec<String> {
         gateways
@@ -805,10 +881,10 @@ fn resolve_candidates(raw_url: &str, gateways: &[String]) -> ResolvedUrl {
             .collect()
     };
 
-    if raw_url.len() >= 7 && raw_url[..7].eq_ignore_ascii_case("ipfs://") {
-        let rest = raw_url[7..]
+    if let Some(after_scheme) = strip_prefix_ignore_ascii_case(raw_url, "ipfs://") {
+        let rest = after_scheme
             .strip_prefix("ipfs/")
-            .unwrap_or(&raw_url[7..])
+            .unwrap_or(after_scheme)
             .trim_start_matches('/');
         if rest.is_empty() {
             return ResolvedUrl::Refused;
@@ -1630,5 +1706,218 @@ mod tests {
             forbidden.accept().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn malformed_unicode_url_is_refused_and_falls_back_to_valid_url() {
+        let good = b"good".to_vec();
+        let good_hash = body_hash(&good);
+        let good_bg = good.clone();
+        let fixture = HttpFixture::start(move |path, _| {
+            let good = good_bg.clone();
+            async move {
+                match path.as_str() {
+                    "/good" => http_response("200 OK", "", &good),
+                    _ => http_response("404 Not Found", "", b""),
+                }
+            }
+        });
+
+        let malformed = "a://éé".to_owned();
+        let good_url = fixture.url("/good");
+        let fetcher = test_fetcher(Vec::new());
+        let out = fetcher
+            .fetch(&[Target {
+                kind: Kind::Pool,
+                hash: good_hash,
+                urls: vec![malformed.clone(), good_url.clone()],
+            }])
+            .unwrap();
+
+        assert_eq!(
+            out.bodies.get(Kind::Pool, &good_hash),
+            Some(good.as_slice())
+        );
+        assert_eq!(out.report.fetched, 1);
+        assert_eq!(out.report.failures.refused_address, 1);
+        assert_eq!(out.report.failures.total(), 1);
+        assert!(out.attempted_urls.contains(&malformed));
+        assert!(out.attempted_urls.contains(&good_url));
+    }
+
+    #[test]
+    fn gateway_alias_preserves_governance_size_cap_across_calls_and_within_batch() {
+        let drep_body = vec![b'g'; 2048];
+        let drep_hash = body_hash(&drep_body);
+        let drep_bg = drep_body.clone();
+
+        let gw = HttpFixture::start(move |path, _| {
+            let body = drep_bg.clone();
+            async move {
+                match path.as_str() {
+                    "/ipfs/QmAliasCid"
+                    | "/ipfs/QmReverseCid"
+                    | "/ipfs/QmBatchCid"
+                    | "/ipfs/QmPoolOnlyCid" => http_response("200 OK", "", &body),
+                    _ => http_response("404 Not Found", "", b""),
+                }
+            }
+        });
+
+        // Sequential calls: Pool claims ipfs:// first and rejects 2 KB as Size;
+        // later DRep using the equivalent gateway URL still retrieves it, and a
+        // third Proposal call serves from the run cache without another hit.
+        let fetcher = test_fetcher(vec![gw.url("")]);
+        let first = fetcher
+            .fetch(&[Target {
+                kind: Kind::Pool,
+                hash: drep_hash,
+                urls: vec!["ipfs://QmAliasCid".to_owned()],
+            }])
+            .unwrap();
+        assert!(first.bodies.is_empty());
+        assert_eq!(first.report.failures.size, 1);
+        assert_eq!(gw.hit_count("/ipfs/QmAliasCid"), 1);
+
+        let second = fetcher
+            .fetch(&[Target {
+                kind: Kind::Drep,
+                hash: drep_hash,
+                urls: vec![format!("{}/ipfs/QmAliasCid", gw.url(""))],
+            }])
+            .unwrap();
+        assert_eq!(
+            second.bodies.get(Kind::Drep, &drep_hash),
+            Some(drep_body.as_slice())
+        );
+        assert!(second.report.failures.is_empty());
+        assert_eq!(gw.hit_count("/ipfs/QmAliasCid"), 2);
+
+        let third = fetcher
+            .fetch(&[Target {
+                kind: Kind::Proposal,
+                hash: drep_hash,
+                urls: vec![format!("{}/ipfs/QmAliasCid", gw.url(""))],
+            }])
+            .unwrap();
+        assert_eq!(
+            third.bodies.get(Kind::Proposal, &drep_hash),
+            Some(drep_body.as_slice())
+        );
+        assert_eq!(gw.hit_count("/ipfs/QmAliasCid"), 2);
+
+        // Reverse alias order: Pool hits gateway URL first, DRep follows via ipfs://.
+        let rev_fetcher = test_fetcher(vec![gw.url("")]);
+        let rev_pool = rev_fetcher
+            .fetch(&[Target {
+                kind: Kind::Pool,
+                hash: drep_hash,
+                urls: vec![format!("{}/ipfs/QmReverseCid", gw.url(""))],
+            }])
+            .unwrap();
+        assert!(rev_pool.bodies.is_empty());
+        assert_eq!(rev_pool.report.failures.size, 1);
+
+        let rev_drep = rev_fetcher
+            .fetch(&[Target {
+                kind: Kind::Drep,
+                hash: drep_hash,
+                urls: vec!["ipfs://QmReverseCid".to_owned()],
+            }])
+            .unwrap();
+        assert_eq!(
+            rev_drep.bodies.get(Kind::Drep, &drep_hash),
+            Some(drep_body.as_slice())
+        );
+
+        // Same-kind alias after Size is NOT retried; non-size failures are NOT
+        // retried for governance either.
+        let dedup_fetcher = test_fetcher(vec![gw.url("")]);
+        let _ = dedup_fetcher
+            .fetch(&[
+                Target {
+                    kind: Kind::Pool,
+                    hash: drep_hash,
+                    urls: vec!["ipfs://QmPoolOnlyCid".to_owned()],
+                },
+                Target {
+                    kind: Kind::Pool,
+                    hash: [0x55u8; 32],
+                    urls: vec!["ipfs://QmMissingCid".to_owned()],
+                },
+            ])
+            .unwrap();
+        let _ = dedup_fetcher
+            .fetch(&[
+                Target {
+                    kind: Kind::Pool,
+                    hash: drep_hash,
+                    urls: vec![format!("{}/ipfs/QmPoolOnlyCid", gw.url(""))],
+                },
+                Target {
+                    kind: Kind::Drep,
+                    hash: [0x55u8; 32],
+                    urls: vec![format!("{}/ipfs/QmMissingCid", gw.url(""))],
+                },
+            ])
+            .unwrap();
+        assert_eq!(gw.hit_count("/ipfs/QmPoolOnlyCid"), 1);
+        assert_eq!(gw.hit_count("/ipfs/QmMissingCid"), 1);
+
+        // Within one batch, aliased Pool and DRep coordinate at resolved-candidate
+        // scope: one HTTP GET serves DRep while Pool still refuses >512 B.
+        let batch_fetcher = test_fetcher(vec![gw.url("")]);
+        let batch = batch_fetcher
+            .fetch(&[
+                Target {
+                    kind: Kind::Pool,
+                    hash: drep_hash,
+                    urls: vec!["ipfs://QmBatchCid".to_owned()],
+                },
+                Target {
+                    kind: Kind::Drep,
+                    hash: drep_hash,
+                    urls: vec![format!("{}/ipfs/QmBatchCid", gw.url(""))],
+                },
+            ])
+            .unwrap();
+        assert!(batch.bodies.get(Kind::Pool, &drep_hash).is_none());
+        assert_eq!(
+            batch.bodies.get(Kind::Drep, &drep_hash),
+            Some(drep_body.as_slice())
+        );
+        assert_eq!(gw.hit_count("/ipfs/QmBatchCid"), 1);
+    }
+
+    #[test]
+    fn deadline_cancellation_retains_completed_failure_counts() {
+        let fixture = HttpFixture::start(|path, _| async move {
+            match path.as_str() {
+                "/missing" => http_response("404 Not Found", "", b"gone"),
+                "/slow" => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    http_response("200 OK", "", b"late")
+                }
+                _ => http_response("404 Not Found", "", b""),
+            }
+        });
+
+        let missing_url = fixture.url("/missing");
+        let slow_url = fixture.url("/slow");
+        let fetcher = test_fetcher(Vec::new()).with_deadline(Duration::from_millis(150));
+        let out = fetcher
+            .fetch(&[Target {
+                kind: Kind::Pool,
+                hash: body_hash(b"late"),
+                urls: vec![missing_url.clone(), slow_url.clone()],
+            }])
+            .unwrap();
+
+        assert!(out.bodies.is_empty());
+        assert!(out.report.deadline_reached);
+        assert_eq!(fixture.hit_count("/missing"), 1);
+        assert_eq!(out.report.failures.http_status, 1);
+        assert!(out.attempted_urls.contains(&missing_url));
+        assert!(!out.attempted_urls.contains(&slow_url));
     }
 }
