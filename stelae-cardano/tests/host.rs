@@ -4012,41 +4012,81 @@ fn anchors_backfill_resumes_after_publish_and_gather_interruptions_without_reask
     assert_eq!(fixture.hit_count("/h2"), 1);
     assert_eq!(fixture.hit_count("/fail"), 1);
 
-    // Part B: Interruption mid-gather (first URL finishes and journals; second URL
-    // blocks until cancelled). Resume skips the first URL and fetches only the
-    // second.
+    // Part B: Interruption mid-gather. `/fast` finishes and persists before
+    // cancellation; `/slow` (only URL for h2) and `/slow-a` (first URL for h3)
+    // are interrupted in flight; `/z-fallback` (second URL for h3) has not
+    // started yet. On resume, none of the started URLs is asked again, h2 stays
+    // best-effort missing, and h3 is fetched via `/z-fallback`.
+    let body_3 = br#"{"name":"pool-3"}"#.to_vec();
+    let h3 = body_hash(&body_3);
+    let g_root = tempfile::tempdir().unwrap();
+    let g_work = g_root.path().join("work");
+    let g_sets = g_root.path().join("sets");
+    let g_out = g_root.path().join("anchors");
+    std::fs::create_dir_all(&g_sets).unwrap();
+
     let cancel_g = CancellationToken::new();
     let cancel_trigger = cancel_g.clone();
+    let slow_a_started = Arc::new(AtomicUsize::new(0));
+    let slow_a_started_f2 = slow_a_started.clone();
+    let b3_g = body_3.clone();
+    let gather_fixture_2 = LocalAnchorFixture::start(move |path| {
+        let b3 = b3_g.clone();
+        let slow_a_started = slow_a_started_f2.clone();
+        async move {
+            match path.as_str() {
+                "/slow-a" => {
+                    slow_a_started.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    fixture_http("200 OK", "", &b3)
+                }
+                "/z-fallback" => fixture_http("200 OK", "", &b3),
+                _ => fixture_http("404 Not Found", "", b""),
+            }
+        }
+    });
+
+    let fast_body_path = anchors_backfill::bodies_dir(&g_work).join(hex::encode(h1));
     let b1_g = body_1.clone();
     let b2_g = body_2.clone();
     let gather_fixture = LocalAnchorFixture::start(move |path| {
         let b1 = b1_g.clone();
         let b2 = b2_g.clone();
         let cancel_trigger = cancel_trigger.clone();
+        let fast_body_path = fast_body_path.clone();
+        let slow_a_started = slow_a_started.clone();
         async move {
             match path.as_str() {
                 "/fast" => fixture_http("200 OK", "", &b1),
                 "/slow" => {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while (!fast_body_path.exists() || slow_a_started.load(Ordering::SeqCst) == 0)
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
                     cancel_trigger.cancel();
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     fixture_http("200 OK", "", &b2)
                 }
                 _ => fixture_http("404 Not Found", "", b""),
             }
         }
     });
-    let g_root = tempfile::tempdir().unwrap();
-    let g_work = g_root.path().join("work");
-    let g_sets = g_root.path().join("sets");
-    let g_out = g_root.path().join("anchors");
-    std::fs::create_dir_all(&g_sets).unwrap();
+
     let g_set_1 = CapturedSet {
         network_magic: 2,
         sequence: 1,
         pools: BTreeMap::from([
             (h1, BTreeSet::from([gather_fixture.url("/fast")])),
             (h2, BTreeSet::from([gather_fixture.url("/slow")])),
+            (
+                h3,
+                BTreeSet::from([
+                    gather_fixture_2.url("/slow-a"),
+                    gather_fixture_2.url("/z-fallback"),
+                ]),
+            ),
         ]),
         dreps: BTreeMap::new(),
         proposals: BTreeMap::new(),
@@ -4082,6 +4122,9 @@ fn anchors_backfill_resumes_after_publish_and_gather_interruptions_without_reask
         "{cancelled:?}"
     );
     assert_eq!(gather_fixture.hit_count("/fast"), 1);
+    assert_eq!(gather_fixture.hit_count("/slow"), 1);
+    assert_eq!(gather_fixture_2.hit_count("/slow-a"), 1);
+    assert_eq!(gather_fixture_2.hit_count("/z-fallback"), 0);
 
     let resumed_g = anchors_backfill::run(
         &g_repo,
@@ -4096,10 +4139,252 @@ fn anchors_backfill_resumes_after_publish_and_gather_interruptions_without_reask
     )
     .unwrap();
     assert_eq!(resumed_g.sequences_written, 1);
+    assert_eq!(resumed_g.pools.expected, 3);
+    // h1 was persisted before cancellation and h3 succeeded via `/z-fallback`;
+    // h2's only URL `/slow` was interrupted in flight and is not re-asked.
     assert_eq!(resumed_g.pools.present, 2);
-    // `/fast` was already persisted and journaled, so it was never asked a second
-    // time.
     assert_eq!(gather_fixture.hit_count("/fast"), 1);
+    assert_eq!(gather_fixture.hit_count("/slow"), 1);
+    assert_eq!(gather_fixture_2.hit_count("/slow-a"), 1);
+    assert_eq!(gather_fixture_2.hit_count("/z-fallback"), 1);
+
+    let g_dir = SnapshotDir::open(&g_out).unwrap();
+    let g_snap = g_dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    assert!(validate(&g_snap, &g_set_1.expected()).unwrap().is_valid());
+    let g_bodies = bodies_of(&g_snap).unwrap();
+    assert_eq!(g_bodies.get(Kind::Pool, &h1), Some(body_1.as_slice()));
+    assert_eq!(g_bodies.get(Kind::Pool, &h2), None);
+    assert_eq!(g_bodies.get(Kind::Pool, &h3), Some(body_3.as_slice()));
+}
+
+#[test]
+fn anchors_backfill_recovers_partial_journal_tail_and_refuses_malformed_interior() {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        io::Write as _,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Kind};
+    use stelae_cardano::{
+        anchors::{
+            backfill::{self as anchors_backfill, Options as BackfillOptions},
+            captured_path,
+            fetch::Fetcher,
+            write_captured_set, AnchorsRepo, CapturedSet, Error as AnchorsError,
+        },
+        testing::loopback::{Loopback, Verdict},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let body_1 = br#"{"name":"pool-tail-1"}"#.to_vec();
+    let h1 = body_hash(&body_1);
+    let body_2 = br#"{"name":"pool-tail-2"}"#.to_vec();
+    let h2 = body_hash(&body_2);
+
+    let b1 = body_1.clone();
+    let b2 = body_2.clone();
+    let fixture = LocalAnchorFixture::start(move |path| {
+        let b1 = b1.clone();
+        let b2 = b2.clone();
+        async move {
+            match path.as_str() {
+                "/h1" => fixture_http("200 OK", "", &b1),
+                "/h2" => fixture_http("200 OK", "", &b2),
+                _ => fixture_http("404 Not Found", "", b""),
+            }
+        }
+    });
+
+    let reg_dir = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(reg_dir.path()).unwrap();
+    let root_repo: stelae_cardano::Repository =
+        loopback.repository("cardano/tail").parse().unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    let sets = root.path().join("sets");
+    std::fs::create_dir_all(&sets).unwrap();
+
+    let set_2 = CapturedSet {
+        network_magic: 2,
+        sequence: 2,
+        pools: BTreeMap::from([(h1, BTreeSet::from([fixture.url("/h1")]))]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let set_3 = CapturedSet {
+        network_magic: 2,
+        sequence: 3,
+        pools: BTreeMap::from([(h2, BTreeSet::from([fixture.url("/h2")]))]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let set_4 = CapturedSet {
+        network_magic: 2,
+        sequence: 4,
+        pools: BTreeMap::from([
+            (h1, BTreeSet::from([fixture.url("/h1")])),
+            (h2, BTreeSet::from([fixture.url("/h2")])),
+        ]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let set_5 = CapturedSet {
+        network_magic: 2,
+        sequence: 5,
+        pools: BTreeMap::from([(h2, BTreeSet::from([fixture.url("/h2")]))]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    for s in [&set_2, &set_3, &set_4, &set_5] {
+        write_captured_set(&sets.join(format!("{}.json", s.sequence)), s).unwrap();
+    }
+    write_captured_set(&captured_path(&work, 5), &set_5).unwrap();
+
+    // Run 1: publish epoch-2 cleanly, leave epoch-3 held with latest at 2.
+    let latest_puts = Arc::new(AtomicUsize::new(0));
+    let latest_puts_rule = latest_puts.clone();
+    loopback.rule(move |seen| {
+        if seen.method == "PUT" && seen.path.ends_with("/manifests/latest") {
+            let n = latest_puts_rule.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                return Verdict::Refuse(403);
+            }
+        }
+        Verdict::Proceed
+    });
+
+    let open_reg = || {
+        AnchorsRepo::open_registry(
+            &root_repo,
+            true,
+            stelae_cardano::Auth::Anonymous,
+            root.path().join("scratch"),
+            Default::default(),
+            &Observer::silent(),
+        )
+        .unwrap()
+    };
+
+    assert!(anchors_backfill::run(
+        &open_reg(),
+        BackfillOptions {
+            sets_dir: sets.clone(),
+            recovered_dir: None,
+            work_dir: work.clone(),
+            network_magic: 2,
+            fetcher: Fetcher::new(Default::default()).allow_private_addresses(),
+            cancel: CancellationToken::new(),
+        },
+    )
+    .is_err());
+
+    // Simulate a partial final append (no trailing newline) left by ENOSPC or
+    // crash.
+    let jpath = anchors_backfill::journal_path(&work);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&jpath)
+            .unwrap();
+        f.write_all(br#"{"kind":"url","url":"http://partial-append"#)
+            .unwrap();
+    }
+
+    // Run 2: recovers partial tail, accepts held epoch-3, appends sequence 3 to
+    // the repaired journal, then faults on epoch-4 latest move so a second
+    // restart must read the repaired + appended journal.
+    let run2_latest_puts = Arc::new(AtomicUsize::new(0));
+    let run2_rule = run2_latest_puts.clone();
+    loopback.rule(move |seen| {
+        if seen.method == "PUT" && seen.path.ends_with("/manifests/latest") {
+            let n = run2_rule.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                return Verdict::Refuse(403);
+            }
+        }
+        Verdict::Proceed
+    });
+    assert!(anchors_backfill::run(
+        &open_reg(),
+        BackfillOptions {
+            sets_dir: sets.clone(),
+            recovered_dir: None,
+            work_dir: work.clone(),
+            network_magic: 2,
+            fetcher: Fetcher::new(Default::default()).allow_private_addresses(),
+            cancel: CancellationToken::new(),
+        },
+    )
+    .is_err());
+    assert_eq!(open_reg().latest_sequence().unwrap(), Some(3));
+
+    // Run 3 (second restart): reads the repaired + appended journal cleanly,
+    // accepts held epoch-4, finishes with every URL asked only once.
+    loopback.rule(|_| Verdict::Proceed);
+    let report = anchors_backfill::run(
+        &open_reg(),
+        BackfillOptions {
+            sets_dir: sets.clone(),
+            recovered_dir: None,
+            work_dir: work.clone(),
+            network_magic: 2,
+            fetcher: Fetcher::new(Default::default()).allow_private_addresses(),
+            cancel: CancellationToken::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.sequences_resumed, 2);
+    assert_eq!(report.sequences_written, 1);
+    assert_eq!(fixture.hit_count("/h1"), 1);
+    assert_eq!(fixture.hit_count("/h2"), 1);
+
+    let reg = stelae_cardano::testing::open_repository(
+        &loopback.repository("cardano/tail/anchors"),
+        &root.path().join("verify-scratch"),
+    );
+    let s4 = reg.pull_sequence(&AnchorsProfile, 4).unwrap();
+    assert!(validate(&s4, &set_4.expected()).unwrap().is_valid());
+    let b4 = bodies_of(&s4).unwrap();
+    assert_eq!(b4.get(Kind::Pool, &h1), Some(body_1.as_slice()));
+    assert_eq!(b4.get(Kind::Pool, &h2), Some(body_2.as_slice()));
+
+    // A malformed interior record in the journal is still refused.
+    let bad_work = root.path().join("bad-work");
+    write_captured_set(&captured_path(&bad_work, 5), &set_5).unwrap();
+    let bad_journal = anchors_backfill::journal_path(&bad_work);
+    std::fs::create_dir_all(bad_journal.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bad_journal,
+        concat!(
+            "{\"kind\":\"sequence\",\"sequence\":2}\n",
+            "corrupt-interior-line\n",
+            "{\"kind\":\"sequence\",\"sequence\":3}\n",
+        ),
+    )
+    .unwrap();
+    let err = anchors_backfill::run(
+        &open_reg(),
+        BackfillOptions {
+            sets_dir: sets,
+            recovered_dir: None,
+            work_dir: bad_work,
+            network_magic: 2,
+            fetcher: Fetcher::new(Default::default()).allow_private_addresses(),
+            cancel: CancellationToken::new(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, AnchorsError::BackfillJournal { .. }),
+        "{err:?}"
+    );
 }
 
 #[test]

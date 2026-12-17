@@ -11,7 +11,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use stelae_anchors::{body_hash, Bodies, Kind};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{
     captured_dir,
@@ -126,11 +126,15 @@ enum JournalLine {
 struct JournalState {
     attempted_urls: HashSet<String>,
     published_sequences: BTreeSet<u64>,
+    valid_len: u64,
+    truncated_bytes: u64,
 }
 
 struct JournalWriter {
     path: PathBuf,
     file: File,
+    len: u64,
+    failed: bool,
 }
 
 impl JournalWriter {
@@ -138,27 +142,49 @@ impl JournalWriter {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io(path, e))?;
         }
+        let existed = path.exists();
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
             .map_err(|e| Error::io(path, e))?;
+        if !existed {
+            if let Some(parent) = path.parent() {
+                batch::sync_dir(parent).map_err(|e| Error::io(path, e))?;
+            }
+        }
+        let len = file.metadata().map_err(|e| Error::io(path, e))?.len();
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            len,
+            failed: false,
         })
     }
 
     fn append(&mut self, line: &JournalLine) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::io(
+                &self.path,
+                io::Error::other("backfill journal append previously failed"),
+            ));
+        }
         let mut encoded = serde_json::to_vec(line).map_err(|e| Error::BackfillJournal {
             path: self.path.clone(),
             reason: e.to_string(),
         })?;
         encoded.push(b'\n');
-        self.file
-            .write_all(&encoded)
-            .map_err(|e| Error::io(&self.path, e))?;
-        self.file.sync_data().map_err(|e| Error::io(&self.path, e))
+        if let Err(e) = self.file.write_all(&encoded) {
+            self.failed = true;
+            let _ = self.file.set_len(self.len);
+            return Err(Error::io(&self.path, e));
+        }
+        if let Err(e) = self.file.sync_data() {
+            self.failed = true;
+            return Err(Error::io(&self.path, e));
+        }
+        self.len += encoded.len() as u64;
+        Ok(())
     }
 }
 
@@ -168,15 +194,35 @@ fn read_journal(path: &Path) -> Result<JournalState, Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(JournalState::default()),
         Err(e) => return Err(Error::io(path, e)),
     };
+    let mut reader = BufReader::new(file);
     let mut state = JournalState::default();
-    for (idx, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|e| Error::io(path, e))?;
-        if line.trim().is_empty() {
+    let mut buf = Vec::new();
+    let mut line_no = 0usize;
+    loop {
+        buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| Error::io(path, e))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if !buf.ends_with(b"\n") {
+            // An unterminated final fragment comes from an interrupted append;
+            // keep all earlier complete lines and let recovery truncate the tail.
+            state.truncated_bytes = n as u64;
+            break;
+        }
+        state.valid_len += n as u64;
+        let trimmed = buf.trim_ascii();
+        if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<JournalLine>(&line).map_err(|e| Error::BackfillJournal {
-            path: path.to_path_buf(),
-            reason: format!("line {}: {e}", idx + 1),
+        match serde_json::from_slice::<JournalLine>(trimmed).map_err(|e| {
+            Error::BackfillJournal {
+                path: path.to_path_buf(),
+                reason: format!("line {line_no}: {e}"),
+            }
         })? {
             JournalLine::Url { url } => {
                 state.attempted_urls.insert(url);
@@ -187,6 +233,15 @@ fn read_journal(path: &Path) -> Result<JournalState, Error> {
         }
     }
     Ok(state)
+}
+
+fn truncate_journal(path: &Path, valid_len: u64) -> Result<(), Error> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| Error::io(path, e))?;
+    file.set_len(valid_len).map_err(|e| Error::io(path, e))?;
+    file.sync_all().map_err(|e| Error::io(path, e))
 }
 
 /// First deterministic difference between the live publisher's captured set
@@ -479,6 +534,14 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
 
     let resume_start = last_journaled.map_or(first, |s| s + 1);
     let gather_start = resume_start.max(held_latest.map_or(first, |l| l + 1));
+    if journal.truncated_bytes > 0 {
+        warn!(
+            path = %jpath.display(),
+            discarded_bytes = journal.truncated_bytes,
+            "discarding incomplete trailing backfill journal record"
+        );
+        truncate_journal(&jpath, journal.valid_len)?;
+    }
     let bdir = bodies_dir(&options.work_dir);
     let mut fetched_bodies = load_cached_bodies(&bdir)?;
     let journal_writer = Arc::new(Mutex::new(JournalWriter::open(&jpath)?));
@@ -651,4 +714,140 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
         "anchors backfill finished"
     );
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_recovers_partial_tail_and_supports_append_and_second_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let valid_prefix = concat!(
+            "{\"kind\":\"sequence\",\"sequence\":2}\n",
+            "{\"kind\":\"url\",\"url\":\"https://example.test/a\"}\n",
+        );
+        let partial_tail = "{\"kind\":\"url\",\"url\":\"https://example.test/b";
+        fs::write(&path, format!("{valid_prefix}{partial_tail}")).unwrap();
+
+        let state = read_journal(&path).unwrap();
+        assert_eq!(state.published_sequences, BTreeSet::from([2]));
+        assert_eq!(
+            state.attempted_urls,
+            HashSet::from(["https://example.test/a".to_owned()])
+        );
+        assert_eq!(state.valid_len, valid_prefix.len() as u64);
+        assert_eq!(state.truncated_bytes, partial_tail.len() as u64);
+
+        truncate_journal(&path, state.valid_len).unwrap();
+        let mut writer = JournalWriter::open(&path).unwrap();
+        writer
+            .append(&JournalLine::Url {
+                url: "https://example.test/b".to_owned(),
+            })
+            .unwrap();
+        writer
+            .append(&JournalLine::Sequence { sequence: 3 })
+            .unwrap();
+        drop(writer);
+
+        let reread = read_journal(&path).unwrap();
+        assert_eq!(reread.truncated_bytes, 0);
+        assert_eq!(reread.published_sequences, BTreeSet::from([2, 3]));
+        assert_eq!(
+            reread.attempted_urls,
+            HashSet::from([
+                "https://example.test/a".to_owned(),
+                "https://example.test/b".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn journal_recovers_partial_first_line_and_invalid_utf8_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_only = dir.path().join("first-only.jsonl");
+        fs::write(&first_only, "{\"kind\":\"url\",\"url\":\"").unwrap();
+
+        let state = read_journal(&first_only).unwrap();
+        assert!(state.published_sequences.is_empty());
+        assert!(state.attempted_urls.is_empty());
+        assert_eq!(state.valid_len, 0);
+        assert!(state.truncated_bytes > 0);
+        truncate_journal(&first_only, state.valid_len).unwrap();
+        let mut writer = JournalWriter::open(&first_only).unwrap();
+        writer
+            .append(&JournalLine::Sequence { sequence: 1 })
+            .unwrap();
+        assert_eq!(
+            read_journal(&first_only).unwrap().published_sequences,
+            BTreeSet::from([1])
+        );
+
+        let utf8_tail = dir.path().join("utf8-tail.jsonl");
+        let prefix = b"{\"kind\":\"sequence\",\"sequence\":5}\n";
+        let mut raw = prefix.to_vec();
+        raw.extend_from_slice(&[0xff, 0xfe, 0x00]);
+        fs::write(&utf8_tail, &raw).unwrap();
+
+        let state = read_journal(&utf8_tail).unwrap();
+        assert_eq!(state.published_sequences, BTreeSet::from([5]));
+        assert_eq!(state.valid_len, prefix.len() as u64);
+        assert_eq!(state.truncated_bytes, 3);
+    }
+
+    #[test]
+    fn journal_refuses_malformed_interior_and_terminated_corrupt_lines() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let interior = dir.path().join("interior.jsonl");
+        fs::write(
+            &interior,
+            concat!(
+                "{\"kind\":\"sequence\",\"sequence\":2}\n",
+                "{\"kind\":\"url\",\"broken\n",
+                "{\"kind\":\"url\",\"url\":\"https://example.test/a\"}\n",
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_journal(&interior),
+            Err(Error::BackfillJournal { .. })
+        ));
+
+        let terminated_corrupt = dir.path().join("terminated-corrupt.jsonl");
+        fs::write(
+            &terminated_corrupt,
+            concat!("{\"kind\":\"sequence\",\"sequence\":2}\n", "not-json\n",),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_journal(&terminated_corrupt),
+            Err(Error::BackfillJournal { .. })
+        ));
+
+        let interior_plus_partial = dir.path().join("interior-plus-partial.jsonl");
+        fs::write(&interior_plus_partial, "not-json\n{\"kind\":\"url\":").unwrap();
+        assert!(matches!(
+            read_journal(&interior_plus_partial),
+            Err(Error::BackfillJournal { .. })
+        ));
+    }
+
+    #[test]
+    fn journal_writer_refuses_appends_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut writer = JournalWriter::open(&path).unwrap();
+        writer
+            .append(&JournalLine::Sequence { sequence: 1 })
+            .unwrap();
+        let before = fs::read(&path).unwrap();
+        writer.failed = true;
+        assert!(writer
+            .append(&JournalLine::Sequence { sequence: 2 })
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
 }

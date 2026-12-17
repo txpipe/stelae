@@ -152,14 +152,18 @@ pub struct FetchOutput {
 }
 
 /// Incremental event emitted while fetching so a resumable caller can persist
-/// verified bodies and tried URLs before the pass ends.
+/// tried URLs before outbound requests leave and verified bodies as they
+/// arrive.
 #[derive(Debug, Clone, Copy)]
 pub enum FetchEvent<'a> {
+    /// A verified body matching an expected hash was received.
     Body { hash: [u8; 32], body: &'a [u8] },
+    /// An outbound request for `url` is about to be issued, or `url` was
+    /// refused locally before any request was sent.
     UrlAttempted { url: &'a str },
 }
 
-/// Observer invoked as bodies are verified and URLs finish being tried.
+/// Observer invoked as URLs are about to be requested and bodies are verified.
 pub type FetchObserver = Arc<dyn Fn(FetchEvent<'_>) -> Result<(), Error> + Send + Sync>;
 
 /// Test-only DNS lookup callback.
@@ -345,7 +349,8 @@ impl Fetcher {
         self
     }
 
-    /// Observe verified bodies and finished URL attempts as they happen.
+    /// Observe URL attempts before outbound requests leave and verified bodies
+    /// as they arrive.
     pub fn with_observer(mut self, observer: FetchObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -485,6 +490,8 @@ impl Fetcher {
             }
         }
 
+        let start = Instant::now();
+        let deadline_at = start + budget;
         let abort = CancellationToken::new();
         let ctx = Arc::new(FetchContext {
             client: self.client()?,
@@ -497,12 +504,12 @@ impl Fetcher {
             expected_by_hash,
             candidate_max_bytes,
             observer: self.observer.clone(),
+            cancel: self.cancel.clone(),
+            deadline_at,
             abort: abort.clone(),
             progress: Mutex::new(FetchProgress::default()),
         });
 
-        let start = Instant::now();
-        let deadline_at = start + budget;
         let mut tasks = JoinSet::new();
         for target in pending {
             let ctx = ctx.clone();
@@ -537,6 +544,7 @@ impl Fetcher {
                 }
             }
         }
+        abort.cancel();
         tasks.abort_all();
         while let Some(res) = tasks.join_next().await {
             if let Err(err) = res {
@@ -626,8 +634,27 @@ struct FetchContext {
     expected_by_hash: HashMap<[u8; 32], Vec<Kind>>,
     candidate_max_bytes: HashMap<String, usize>,
     observer: Option<FetchObserver>,
+    cancel: Option<CancellationToken>,
+    deadline_at: Instant,
     abort: CancellationToken,
     progress: Mutex<FetchProgress>,
+}
+
+impl FetchContext {
+    fn is_stopping(&self) -> bool {
+        self.abort.is_cancelled()
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            || Instant::now() >= self.deadline_at
+    }
+}
+
+enum CandidateResult {
+    Ok(Vec<u8>),
+    Failed(FailureCause),
+    Aborted,
 }
 
 fn emit_event(ctx: &FetchContext, event: FetchEvent<'_>) -> bool {
@@ -649,7 +676,7 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
     let kind_limit = max_bytes(target.kind);
 
     for raw_url in &target.urls {
-        if ctx.abort.is_cancelled() {
+        if ctx.is_stopping() {
             return;
         }
         {
@@ -692,8 +719,9 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
 
         let mut reported = None;
         let mut tried_any = false;
+        let mut url_emitted = false;
         for candidate in urls {
-            if ctx.abort.is_cancelled() {
+            if ctx.is_stopping() {
                 return;
             }
             let candidate_key = candidate_dedup_key(&candidate);
@@ -711,65 +739,71 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
                 continue;
             }
             tried_any = true;
-            let cause = match fetch_candidate_url(&ctx, &candidate, fetch_limit).await {
-                Ok(body) => {
-                    let actual = body_hash(&body);
-                    if actual == target.hash && body.len() <= kind_limit {
-                        if !emit_event(
-                            &ctx,
-                            FetchEvent::Body {
-                                hash: actual,
-                                body: &body,
-                            },
-                        ) {
+            let cause =
+                match fetch_candidate_url(&ctx, raw_url, &mut url_emitted, &candidate, fetch_limit)
+                    .await
+                {
+                    CandidateResult::Aborted => return,
+                    CandidateResult::Ok(body) => {
+                        let actual = body_hash(&body);
+                        if actual == target.hash && body.len() <= kind_limit {
+                            if !emit_event(
+                                &ctx,
+                                FetchEvent::Body {
+                                    hash: actual,
+                                    body: &body,
+                                },
+                            ) {
+                                return;
+                            }
+                            {
+                                let mut progress = ctx.progress.lock().expect("progress lock");
+                                progress.found_bodies.entry(actual).or_insert(body);
+                                progress.attempted_urls.push(raw_url.clone());
+                            }
+                            if !url_emitted {
+                                emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url });
+                            }
                             return;
                         }
+                        let oversize_for_kind = body.len() > kind_limit;
+                        if ctx
+                            .expected_by_hash
+                            .get(&actual)
+                            .is_some_and(|ks| ks.iter().any(|&k| body.len() <= max_bytes(k)))
                         {
-                            let mut progress = ctx.progress.lock().expect("progress lock");
-                            progress.found_bodies.entry(actual).or_insert(body);
-                            progress.attempted_urls.push(raw_url.clone());
+                            if !emit_event(
+                                &ctx,
+                                FetchEvent::Body {
+                                    hash: actual,
+                                    body: &body,
+                                },
+                            ) {
+                                return;
+                            }
+                            ctx.progress
+                                .lock()
+                                .expect("progress lock")
+                                .found_bodies
+                                .entry(actual)
+                                .or_insert(body);
                         }
-                        emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url });
-                        return;
-                    }
-                    let oversize_for_kind = body.len() > kind_limit;
-                    if ctx
-                        .expected_by_hash
-                        .get(&actual)
-                        .is_some_and(|ks| ks.iter().any(|&k| body.len() <= max_bytes(k)))
-                    {
-                        if !emit_event(
-                            &ctx,
-                            FetchEvent::Body {
-                                hash: actual,
-                                body: &body,
-                            },
-                        ) {
-                            return;
+                        if oversize_for_kind {
+                            FailureCause::Size
+                        } else {
+                            FailureCause::HashMismatch
                         }
-                        ctx.progress
-                            .lock()
-                            .expect("progress lock")
-                            .found_bodies
-                            .entry(actual)
-                            .or_insert(body);
                     }
-                    if oversize_for_kind {
-                        FailureCause::Size
-                    } else {
-                        FailureCause::HashMismatch
+                    CandidateResult::Failed(cause) => {
+                        if cause == FailureCause::Size {
+                            ctx.session
+                                .lock()
+                                .expect("session lock")
+                                .record_candidate_oversize(&candidate_key, fetch_limit);
+                        }
+                        cause
                     }
-                }
-                Err(cause) => {
-                    if cause == FailureCause::Size {
-                        ctx.session
-                            .lock()
-                            .expect("session lock")
-                            .record_candidate_oversize(&candidate_key, fetch_limit);
-                    }
-                    cause
-                }
-            };
+                };
             if report_last || reported.is_none() {
                 reported = Some(cause);
             }
@@ -784,7 +818,10 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
                     progress.failures.record(cause);
                 }
             }
-            if tried_any && !emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url }) {
+            if tried_any
+                && !url_emitted
+                && !emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url })
+            {
                 return;
             }
         }
@@ -793,16 +830,24 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
 
 async fn fetch_candidate_url(
     ctx: &FetchContext,
+    raw_url: &str,
+    url_emitted: &mut bool,
     initial_url: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, FailureCause> {
-    let mut current = Url::parse(initial_url).map_err(|_| FailureCause::RefusedAddress)?;
+) -> CandidateResult {
+    let mut current = match Url::parse(initial_url) {
+        Ok(url) => url,
+        Err(_) => return CandidateResult::Failed(FailureCause::RefusedAddress),
+    };
     let mut remaining = ctx.request_timeout;
 
     for hop in 0..=MAX_REDIRECTS {
-        let host_key = validate_http_url(&current, ctx.allow_private)?;
+        let host_key = match validate_http_url(&current, ctx.allow_private) {
+            Ok(key) => key,
+            Err(cause) => return CandidateResult::Failed(cause),
+        };
         if remaining.is_zero() {
-            return Err(FailureCause::Connection);
+            return CandidateResult::Failed(FailureCause::Connection);
         }
         let host_sem = ctx
             .host_sems
@@ -811,22 +856,33 @@ async fn fetch_candidate_url(
             .entry(host_key)
             .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PER_HOST)))
             .clone();
-        let _host_permit = host_sem
-            .acquire_owned()
-            .await
-            .map_err(|_| FailureCause::Connection)?;
-        let _global_permit = ctx
-            .global_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| FailureCause::Connection)?;
+        let Ok(_host_permit) = host_sem.acquire_owned().await else {
+            return CandidateResult::Failed(FailureCause::Connection);
+        };
+        let Ok(_global_permit) = ctx.global_sem.clone().acquire_owned().await else {
+            return CandidateResult::Failed(FailureCause::Connection);
+        };
+        if ctx.is_stopping() {
+            return CandidateResult::Aborted;
+        }
+        if !*url_emitted {
+            // Persist the URL attempt before any bytes leave so an in-flight
+            // interruption does not re-ask the origin on resume.
+            if !emit_event(ctx, FetchEvent::UrlAttempted { url: raw_url }) {
+                return CandidateResult::Aborted;
+            }
+            *url_emitted = true;
+            if ctx.is_stopping() {
+                return CandidateResult::Aborted;
+            }
+        }
 
         let hop_start = Instant::now();
-        let response = timeout(remaining, ctx.client.get(current.clone()).send())
-            .await
-            .map_err(|_| FailureCause::Connection)?
-            .map_err(classify_reqwest_error)?;
+        let response = match timeout(remaining, ctx.client.get(current.clone()).send()).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => return CandidateResult::Failed(classify_reqwest_error(err)),
+            Err(_) => return CandidateResult::Failed(FailureCause::Connection),
+        };
 
         let status = response.status();
         if matches!(
@@ -838,30 +894,37 @@ async fn fetch_candidate_url(
                 | StatusCode::PERMANENT_REDIRECT
         ) {
             let Some(location) = response.headers().get(reqwest::header::LOCATION) else {
-                return Err(FailureCause::HttpStatus);
+                return CandidateResult::Failed(FailureCause::HttpStatus);
             };
             if hop == MAX_REDIRECTS {
-                return Err(FailureCause::Connection);
+                return CandidateResult::Failed(FailureCause::Connection);
             }
-            let loc = location.to_str().map_err(|_| FailureCause::Connection)?;
-            current = current.join(loc).map_err(|_| FailureCause::Connection)?;
+            let Ok(loc) = location.to_str() else {
+                return CandidateResult::Failed(FailureCause::Connection);
+            };
+            current = match current.join(loc) {
+                Ok(next) => next,
+                Err(_) => return CandidateResult::Failed(FailureCause::Connection),
+            };
             remaining = remaining.saturating_sub(hop_start.elapsed());
             continue;
         }
         if status != StatusCode::OK {
-            return Err(FailureCause::HttpStatus);
+            return CandidateResult::Failed(FailureCause::HttpStatus);
         }
 
         let body_timeout = remaining.saturating_sub(hop_start.elapsed());
         if body_timeout.is_zero() {
-            return Err(FailureCause::Connection);
+            return CandidateResult::Failed(FailureCause::Connection);
         }
-        return timeout(body_timeout, read_limited_body(response, max_bytes))
-            .await
-            .map_err(|_| FailureCause::Connection)?;
+        return match timeout(body_timeout, read_limited_body(response, max_bytes)).await {
+            Ok(Ok(body)) => CandidateResult::Ok(body),
+            Ok(Err(cause)) => CandidateResult::Failed(cause),
+            Err(_) => CandidateResult::Failed(FailureCause::Connection),
+        };
     }
 
-    Err(FailureCause::Connection)
+    CandidateResult::Failed(FailureCause::Connection)
 }
 
 async fn read_limited_body(
@@ -2000,5 +2063,90 @@ mod tests {
         assert_eq!(out.report.failures.http_status, 1);
         assert!(out.attempted_urls.contains(&missing_url));
         assert!(!out.attempted_urls.contains(&slow_url));
+    }
+
+    #[test]
+    fn observer_records_attempt_before_outbound_request_and_skips_queued_on_cancel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let observed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_in_handler = observed.clone();
+        let cancel = CancellationToken::new();
+        let cancel_in_handler = cancel.clone();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_handler = in_flight.clone();
+        let recorded_before_request = Arc::new(AtomicBool::new(true));
+        let recorded_check = recorded_before_request.clone();
+
+        let fixture = HttpFixture::start(move |path, _| {
+            let observed = observed_in_handler.clone();
+            let cancel = cancel_in_handler.clone();
+            let in_flight = in_flight_handler.clone();
+            let recorded_check = recorded_check.clone();
+            async move {
+                let seen_before_request =
+                    observed.lock().unwrap().iter().any(|u| u.ends_with(&path));
+                if !seen_before_request {
+                    recorded_check.store(false, Ordering::SeqCst);
+                }
+                if in_flight.fetch_add(1, Ordering::SeqCst) + 1 == MAX_CONCURRENT_PER_HOST {
+                    cancel.cancel();
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                http_response("200 OK", "", b"late")
+            }
+        });
+
+        let urls = [
+            fixture.url("/one"),
+            fixture.url("/two"),
+            fixture.url("/three"),
+        ];
+        let observed_cb = observed.clone();
+        let fetcher = test_fetcher(Vec::new())
+            .with_cancel(cancel)
+            .with_observer(Arc::new(move |event| {
+                if let FetchEvent::UrlAttempted { url } = event {
+                    observed_cb.lock().unwrap().push(url.to_owned());
+                }
+                Ok(())
+            }));
+
+        let targets: Vec<Target> = urls
+            .iter()
+            .enumerate()
+            .map(|(i, url)| Target {
+                kind: Kind::Pool,
+                hash: body_hash(&[i as u8]),
+                urls: vec![url.clone()],
+            })
+            .collect();
+        let err = fetcher.fetch(&targets).unwrap_err();
+        assert!(matches!(err, Error::FetchCancelled), "{err:?}");
+        assert!(
+            recorded_before_request.load(Ordering::SeqCst),
+            "observer must record UrlAttempted before the outbound HTTP request reaches the origin"
+        );
+
+        let observed = observed.lock().unwrap();
+        let mut hit_urls = 0usize;
+        let mut unhit_urls = 0usize;
+        for (path, url) in [("/one", &urls[0]), ("/two", &urls[1]), ("/three", &urls[2])] {
+            if fixture.hit_count(path) > 0 {
+                hit_urls += 1;
+                assert!(
+                    observed.contains(url),
+                    "in-flight interrupted URL {url} must be recorded before send"
+                );
+            } else {
+                unhit_urls += 1;
+                assert!(
+                    !observed.contains(url),
+                    "queued URL {url} that never sent must not be marked attempted"
+                );
+            }
+        }
+        assert_eq!(hit_urls, MAX_CONCURRENT_PER_HOST);
+        assert_eq!(unhit_urls, 1);
     }
 }
