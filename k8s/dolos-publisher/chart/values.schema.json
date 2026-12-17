@@ -112,6 +112,98 @@
       },
       "additionalProperties": false
     },
+    "anchors": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "backfillRequired": { "type": "boolean" },
+        "fetch": {
+          "type": "object",
+          "properties": {
+            "gateways": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^https?://[^/ \\t\\r\\n]+(/[^ \\t\\r\\n]*)?$"
+                  }
+                }
+              ]
+            },
+            "userAgent": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "string", "pattern": "^[ \\t!-~]*$" }
+              ]
+            },
+            "deadlineSecs": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "integer", "minimum": 1 }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "backfill": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "artifact": {
+              "oneOf": [
+                { "const": "" },
+                { "type": "null" },
+                {
+                  "type": "string",
+                  "pattern": "^(oci://)?[A-Za-z0-9][^/@ \\t\\r\\n]*(/[^/@ \\t\\r\\n]+)+@sha256:[0-9a-f]{64}$"
+                }
+              ]
+            },
+            "run": {
+              "oneOf": [
+                { "type": "integer", "minimum": 1 },
+                { "type": "string", "pattern": "^[1-9][0-9]*$" },
+                { "const": "" },
+                { "type": "null" }
+              ]
+            },
+            "insecure": { "type": ["boolean", "null"] },
+            "secretName": { "type": ["string", "null"] },
+            "initImage": {
+              "type": "object",
+              "properties": {
+                "repository": { "type": "string", "minLength": 1 },
+                "tag": { "type": "string", "minLength": 1 }
+              },
+              "additionalProperties": false
+            }
+          },
+          "if": {
+            "required": ["enabled"],
+            "properties": { "enabled": { "const": true } }
+          },
+          "then": {
+            "required": ["artifact", "run"],
+            "properties": {
+              "artifact": {
+                "type": "string",
+                "pattern": "^(oci://)?[A-Za-z0-9][^/@ \\t\\r\\n]*(/[^/@ \\t\\r\\n]+)+@sha256:[0-9a-f]{64}$"
+              },
+              "run": {
+                "oneOf": [
+                  { "type": "integer", "minimum": 1 },
+                  { "type": "string", "pattern": "^[1-9][0-9]*$" }
+                ]
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
     "insecure": { "type": "boolean" },
     "publisherSecretName": { "type": "string", "minLength": 1 },
     "backoffLimit": { "type": "integer", "minimum": 0 },

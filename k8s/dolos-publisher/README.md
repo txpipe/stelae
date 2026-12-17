@@ -23,7 +23,9 @@ helm pull oci://ghcr.io/txpipe/charts/dolos-publisher --version <v>
 ## Rendered resources
 
 - ConfigMap `<release>-config`, mounted at `/etc/publisher`, carries
-  `dolos.toml` verbatim from `dolosToml`. No shell entrypoint is generated.
+  `dolos.toml` verbatim from `dolosToml`, appending `[anchors]` and
+  `[anchors.fetch]` when any `anchors` setting differs from its default. No
+  shell entrypoint is generated.
 - PersistentVolumeClaim `<release>-data`, only with `persistence.enabled`
   and no `persistence.existingClaim`. It carries
   `helm.sh/resource-policy: keep`, so `helm uninstall` leaves it.
@@ -38,6 +40,9 @@ helm pull oci://ghcr.io/txpipe/charts/dolos-publisher --version <v>
   Job. Its runs have the Job's pod, labelled `app: <network>-publisher`.
 - CronJob `<network>-freshness`, only when `freshness.schedule` is set, with
   or without `schedule`. See [Freshness check](#freshness-check).
+- Job `<network>-anchors-backfill-<run>`, only when `anchors.backfill.enabled`
+  is `true`, with an init container that unpacks a digest-pinned OCI artifact
+  onto `/data/anchors-backfill`. See [Anchors](#anchors).
 
 A known network (`mainnet`, `preprod`, `preview`) takes its genesis and
 Mithril aggregator from the Dolos catalog, so `dolosToml` names neither.
@@ -171,6 +176,17 @@ adds another Job. To recover, delete the release's backfill Jobs with
 | `freshness.resources` | The check's resources; required with `freshness.schedule` |
 | `freshness.backoffLimit` | Retries before a check is marked failed; default 2 |
 | `freshness.activeDeadlineSeconds` | Seconds a check, its retries included, may last before it is marked failed; default 600 |
+| `anchors.enabled` | Capture and publish `cardano.anchors` snapshots; default `false` |
+| `anchors.backfillRequired` | Refuse starting a live `cardano.anchors` lineage on an empty repository before backfill; default `true` |
+| `anchors.fetch.gateways` | Ordered list of IPFS HTTP(S) gateways; unset uses publisher defaults, `[]` disables IPFS resolution |
+| `anchors.fetch.userAgent` | HTTP `User-Agent` header for off-chain anchor fetches; empty uses publisher default |
+| `anchors.fetch.deadlineSecs` | Per-run deadline in seconds for off-chain anchor fetches; unset uses publisher default |
+| `anchors.backfill.enabled` | Render the one-off anchors backfill Job; default `false`. Needs `persistence.enabled`, and `suspend: true` with `schedule` |
+| `anchors.backfill.artifact` | Digest-pinned OCI artifact reference (`@sha256:...`) holding `sets/` and `recovered/`; required when enabled |
+| `anchors.backfill.run` | Deliberate re-run counter for the anchors backfill Job; required when enabled |
+| `anchors.backfill.insecure` | Plain HTTP when pulling `anchors.backfill.artifact`; defaults to `insecure` |
+| `anchors.backfill.secretName` | Secret for pulling `anchors.backfill.artifact`; defaults to `publisherSecretName`, `""` pulls anonymously |
+| `anchors.backfill.initImage` | ORAS image (`repository`, `tag`) for the backfill unpack init container |
 
 [values.yaml](chart/values.yaml) also exposes transport, secret name, retry
 budget, termination grace period and placement. Initialization fails closed
@@ -327,6 +343,57 @@ which the install notes filter out of the publisher's runs.
   The [publisher docs](../../docs/publisher.md#checking-freshness) have the
   reasoning.
 
+## Anchors
+
+Setting `anchors.enabled: true` writes `[anchors]` (and `[anchors.fetch]` when
+any fetcher setting is given) into the rendered `dolos.toml` so each publisher
+run captures and publishes `cardano.anchors` snapshots beside Dolos snapshots.
+No chart value names an export or local file: the chain is the publisher's
+source. Leave `anchors.backfillRequired: true` (the default) so live runs keep
+captured sets on the claim rather than starting a lineage before the historical
+backfill has seeded the `anchors` repository.
+
+- **Network egress.** Enabling anchors makes the publisher open HTTP(S)
+  connections to arbitrary public hosts named in on-chain anchor URLs. The
+  fetcher resolves each hostname before connecting and refuses private,
+  loopback, link-local and other non-public addresses on both the initial
+  request and every redirect.
+- **Fetcher settings.** `anchors.fetch.gateways` overrides the IPFS HTTP(S)
+  gateway list in the exact order given (pass `[]` to disable IPFS resolution;
+  leave `null` for the publisher's defaults). `anchors.fetch.userAgent` and
+  `anchors.fetch.deadlineSecs` override the HTTP `User-Agent` header and
+  per-run fetch deadline. Any `anchors.fetch.*` value renders `[anchors.fetch]`
+  into `dolos.toml` even while `anchors.enabled` is `false`, so the backfill
+  job below uses the same fetcher settings.
+
+### Historical anchors backfill job
+
+Setting `anchors.backfill.enabled: true` with a digest-pinned
+`anchors.backfill.artifact` (`<registry>/<path>@sha256:<64 hex>`) and a
+positive counter `anchors.backfill.run` renders a one-off Job,
+`<network>-anchors-backfill-<run>`, with the publisher's image, claim, config
+and credentials. Its init container runs `oras pull` against that digest and
+unpacks the artifact's `sets/` and `recovered/` directories into
+`/data/anchors-backfill` on `/data`; the main container then runs
+`stelae-publisher anchors backfill --sets /data/anchors-backfill/sets
+--recovered /data/anchors-backfill/recovered`. The job opens no Dolos store, so
+it needs no volume beyond the claim, where it reads the live publisher's
+captured set and keeps its resume journal.
+
+- **Single-writer procedure.** The claim is `ReadWriteOnce`, and a Job beside
+  the CronJob is a second writer (the chart's own rule). Before enabling
+  `anchors.backfill.enabled`:
+  1. Set `suspend: true` on the scheduled release and wait for any scheduled
+     run in flight to end and its pod to terminate.
+  2. Start the backfill job just after an epoch has been published. A
+     suspension of 3 to 9 hours is well inside the freshness alarm's 36 hours.
+  3. Enable `anchors.backfill.enabled: true` with `anchors.backfill.artifact`
+     and `anchors.backfill.run` (while keeping `suspend: true`; the chart
+     refuses `anchors.backfill.enabled` beside an unsuspended `schedule`, and
+     refuses it without `persistence.enabled`).
+  4. Once the job has ended, set `anchors.backfill.enabled: false` and clear
+     `suspend` (`suspend: false`).
+
 ## Validation
 
 ```sh
@@ -337,7 +404,8 @@ helm template stelae-publisher-preprod k8s/dolos-publisher/chart \
 
 The checks cover direct invocation, the removed `stateEpochs` value refused,
 both `/data` modes, the scheduled form and its refusals, the freshness
-check and its refusals, batching all or none, genesis opt-in, TLS selection, missing or invalid configuration and
+check and its refusals, anchors config rendering, the anchors backfill Job and
+its refusals, batching all or none, genesis opt-in, TLS selection, missing or invalid configuration and
 accidental use of the legacy Dolos image.
 
 ## Upgrade and rollback

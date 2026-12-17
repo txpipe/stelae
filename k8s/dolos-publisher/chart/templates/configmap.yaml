@@ -1,3 +1,4 @@
+{{- $anchorsToml := include "dolos-publisher.anchorsToml" . | trim -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,4 +8,8 @@ metadata:
     {{- include "dolos-publisher.labels" . | nindent 4 }}
 data:
   dolos.toml: |
+    {{- if $anchorsToml }}
+    {{- printf "%s\n\n%s\n" (regexReplaceAll "\n+$" (required "dolosToml is required" .Values.dolosToml) "") $anchorsToml | nindent 4 }}
+    {{- else }}
     {{- required "dolosToml is required" .Values.dolosToml | nindent 4 }}
+    {{- end }}
