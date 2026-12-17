@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 /// Default per-run deadline for fetching missing anchor bodies (30 minutes).
 pub const DEFAULT_ANCHORS_FETCH_DEADLINE_SECS: u64 = 1800;
 
+/// Default deadline for gathering missing anchor bodies during backfill (2
+/// hours).
+pub const DEFAULT_ANCHORS_BACKFILL_DEADLINE_SECS: u64 = 7200;
+
 /// Default `User-Agent` header sent when fetching off-chain anchor bodies.
 pub const DEFAULT_ANCHORS_FETCH_USER_AGENT: &str = "stelae-publisher";
 
@@ -50,13 +54,44 @@ impl Default for AnchorsFetchConfig {
     }
 }
 
+/// Anchors backfill gather settings, under `[anchors.backfill]` in the
+/// publisher's configuration file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnchorsBackfillConfig {
+    pub deadline_secs: u64,
+}
+
+impl Default for AnchorsBackfillConfig {
+    fn default() -> Self {
+        Self {
+            deadline_secs: DEFAULT_ANCHORS_BACKFILL_DEADLINE_SECS,
+        }
+    }
+}
+
 /// Anchors publication settings, under `[anchors]` in the publisher's
-/// configuration file. Disabled by default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// configuration file. Disabled by default; `backfill_required` defaults to
+/// `true` so live runs keep captured sets rather than starting a lineage on an
+/// empty repository before the backfill runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnchorsConfig {
     pub enabled: bool,
+    pub backfill_required: bool,
     pub fetch: AnchorsFetchConfig,
+    pub backfill: AnchorsBackfillConfig,
+}
+
+impl Default for AnchorsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backfill_required: true,
+            fetch: AnchorsFetchConfig::default(),
+            backfill: AnchorsBackfillConfig::default(),
+        }
+    }
 }
 
 /// The Dolos configuration together with publisher-only sections beside it.
@@ -546,5 +581,60 @@ mod tests {
             std::fs::write(&path, format!("{base}\n{bad}")).unwrap();
             assert!(load_publisher(Some(&path)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn anchors_backfill_config_defaults_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dolos.toml");
+        let base =
+            "compatibility = \"v2-beta.1\"\n[chain]\nprotocol = \"cardano\"\nnetwork = \"preview\"\n";
+
+        // Absent [anchors]: backfill_required defaults to true, separate gather
+        // deadline.
+        std::fs::write(&path, base).unwrap();
+        let default = load_publisher(Some(&path)).unwrap();
+        assert!(default.anchors.backfill_required);
+        assert_eq!(
+            default.anchors.backfill.deadline_secs,
+            DEFAULT_ANCHORS_BACKFILL_DEADLINE_SECS
+        );
+        assert_ne!(
+            default.anchors.backfill.deadline_secs,
+            default.anchors.fetch.deadline_secs
+        );
+
+        // Explicit [anchors] without backfill_required still defaults to true.
+        std::fs::write(&path, format!("{base}\n[anchors]\nenabled = true\n")).unwrap();
+        let enabled = load_publisher(Some(&path)).unwrap();
+        assert!(enabled.anchors.backfill_required);
+        assert_eq!(
+            enabled.anchors.backfill.deadline_secs,
+            DEFAULT_ANCHORS_BACKFILL_DEADLINE_SECS
+        );
+
+        // Explicit backfill_required = false and custom
+        // [anchors.backfill].deadline_secs.
+        std::fs::write(
+            &path,
+            format!(
+                "{base}\n[anchors]\nenabled = true\nbackfill_required = false\n\
+                 [anchors.fetch]\ndeadline_secs = 60\n\
+                 [anchors.backfill]\ndeadline_secs = 900\n"
+            ),
+        )
+        .unwrap();
+        let custom = load_publisher(Some(&path)).unwrap();
+        assert!(!custom.anchors.backfill_required);
+        assert_eq!(custom.anchors.fetch.deadline_secs, 60);
+        assert_eq!(custom.anchors.backfill.deadline_secs, 900);
+
+        // Unknown field under [anchors.backfill] is refused.
+        std::fs::write(
+            &path,
+            format!("{base}\n[anchors.backfill]\nunknown_key = true\n"),
+        )
+        .unwrap();
+        assert!(load_publisher(Some(&path)).is_err());
     }
 }

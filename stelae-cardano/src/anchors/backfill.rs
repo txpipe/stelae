@@ -1,0 +1,654 @@
+//! Whole-history `cardano.anchors` backfill from ready-made expected sets.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead as _, BufReader, Write as _},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
+use stelae_anchors::{body_hash, Bodies, Kind};
+use tokio_util::sync::CancellationToken;
+use tracing::info;
+
+use super::{
+    captured_dir,
+    fetch::{self, FetchEvent, FetchReport, Fetcher, Target},
+    list_captured_sets, parse_hex32, publish_one, read_captured_set, read_repository_marker,
+    repository_marker_path, validate_held, Action, AnchorsRepo, CapturedSet, Error, KindReport,
+    LatestState,
+};
+use crate::batch;
+
+type BodyMap = HashMap<[u8; 32], Vec<u8>>;
+
+pub fn state_dir(work_dir: &Path) -> PathBuf {
+    work_dir.join("anchors").join("backfill")
+}
+
+pub fn journal_path(work_dir: &Path) -> PathBuf {
+    state_dir(work_dir).join("journal.jsonl")
+}
+
+pub fn bodies_dir(work_dir: &Path) -> PathBuf {
+    state_dir(work_dir).join("bodies")
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecoveredReport {
+    pub used: u64,
+    pub hash_mismatch: u64,
+    pub unexpected: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackfillReport {
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    pub sequences_written: u64,
+    pub sequences_resumed: u64,
+    pub pools: KindReport,
+    pub dreps: KindReport,
+    pub proposals: KindReport,
+    pub bodies_from_recovered: u64,
+    pub bodies_from_fetching: u64,
+    pub recovered: RecoveredReport,
+    pub fetch: FetchReport,
+}
+
+impl BackfillReport {
+    pub fn format_lines(&self) -> Vec<String> {
+        let noun = if self.sequences_written == 1 {
+            "sequence"
+        } else {
+            "sequences"
+        };
+        let mut lines = vec![
+            format!(
+                "anchors backfill: epoch-{} to epoch-{}, {} {noun} written, {} resumed",
+                self.first_sequence,
+                self.last_sequence,
+                self.sequences_written,
+                self.sequences_resumed,
+            ),
+            format!(
+                "last sequence (epoch-{}): pools {}/{}, dreps {}/{}, proposals {}/{}",
+                self.last_sequence,
+                self.pools.present,
+                self.pools.expected,
+                self.dreps.present,
+                self.dreps.expected,
+                self.proposals.present,
+                self.proposals.expected,
+            ),
+            format!(
+                "bodies: {} from recovered, {} from fetching",
+                self.bodies_from_recovered, self.bodies_from_fetching
+            ),
+            format!(
+                "recovered files: {} used, {} hash mismatch, {} unexpected",
+                self.recovered.used, self.recovered.hash_mismatch, self.recovered.unexpected,
+            ),
+        ];
+        if !self.fetch.failures.is_empty() || self.fetch.deadline_reached {
+            let mut s = format!("fetch: {} fetched", self.fetch.fetched);
+            if !self.fetch.failures.is_empty() {
+                s.push_str(&format!(", failures: {}", self.fetch.failures));
+            }
+            if self.fetch.deadline_reached {
+                s.push_str(", deadline reached");
+            }
+            lines.push(s);
+        }
+        lines
+    }
+}
+
+pub struct Options {
+    pub sets_dir: PathBuf,
+    pub recovered_dir: Option<PathBuf>,
+    pub work_dir: PathBuf,
+    pub network_magic: u32,
+    pub fetcher: Fetcher,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JournalLine {
+    Url { url: String },
+    Sequence { sequence: u64 },
+}
+
+#[derive(Default)]
+struct JournalState {
+    attempted_urls: HashSet<String>,
+    published_sequences: BTreeSet<u64>,
+}
+
+struct JournalWriter {
+    path: PathBuf,
+    file: File,
+}
+
+impl JournalWriter {
+    fn open(path: &Path) -> Result<Self, Error> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::io(path, e))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|e| Error::io(path, e))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
+    fn append(&mut self, line: &JournalLine) -> Result<(), Error> {
+        let mut encoded = serde_json::to_vec(line).map_err(|e| Error::BackfillJournal {
+            path: self.path.clone(),
+            reason: e.to_string(),
+        })?;
+        encoded.push(b'\n');
+        self.file
+            .write_all(&encoded)
+            .map_err(|e| Error::io(&self.path, e))?;
+        self.file.sync_data().map_err(|e| Error::io(&self.path, e))
+    }
+}
+
+fn read_journal(path: &Path) -> Result<JournalState, Error> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(JournalState::default()),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    let mut state = JournalState::default();
+    for (idx, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| Error::io(path, e))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<JournalLine>(&line).map_err(|e| Error::BackfillJournal {
+            path: path.to_path_buf(),
+            reason: format!("line {}: {e}", idx + 1),
+        })? {
+            JournalLine::Url { url } => {
+                state.attempted_urls.insert(url);
+            }
+            JournalLine::Sequence { sequence } => {
+                state.published_sequences.insert(sequence);
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// First deterministic difference between the live publisher's captured set
+/// and the given backfill set at sequence `E`, comparing hashes and URLs.
+pub fn first_set_difference(captured: &CapturedSet, given: &CapturedSet) -> Option<String> {
+    if captured.network_magic != given.network_magic {
+        return Some(format!(
+            "network magic is {}, expected {}",
+            given.network_magic, captured.network_magic
+        ));
+    }
+    for kind in Kind::ALL {
+        let (cap, giv) = (captured.of(kind), given.of(kind));
+        let all_hashes: BTreeSet<&[u8; 32]> = cap.keys().chain(giv.keys()).collect();
+        for hash in all_hashes {
+            match (cap.get(hash), giv.get(hash)) {
+                (Some(_), None) => {
+                    return Some(format!(
+                        "{kind} {} is in the captured set but missing from the given set",
+                        hex::encode(hash)
+                    ))
+                }
+                (None, Some(_)) => {
+                    return Some(format!(
+                        "{kind} {} is in the given set but missing from the captured set",
+                        hex::encode(hash)
+                    ))
+                }
+                (Some(c), Some(g)) if c != g => {
+                    for url in c.iter().chain(g.iter()).collect::<BTreeSet<_>>() {
+                        if !g.contains(url) {
+                            return Some(format!("{kind} {} URL {url:?} is in the captured set but missing from the given set", hex::encode(hash)));
+                        }
+                        if !c.contains(url) {
+                            return Some(format!("{kind} {} URL {url:?} is in the given set but missing from the captured set", hex::encode(hash)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn load_recovered(
+    dir: &Path,
+    expected_hashes: &BTreeSet<[u8; 32]>,
+) -> Result<(BodyMap, RecoveredReport), Error> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| Error::io(dir, e))? {
+        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let hash =
+            name.to_str()
+                .and_then(parse_hex32)
+                .ok_or_else(|| Error::InvalidRecoveredFile {
+                    path: path.clone(),
+                    reason:
+                        "file name must be 64 lowercase hexadecimal characters with no extension"
+                            .to_owned(),
+                })?;
+        if !fs::metadata(&path)
+            .map_err(|e| Error::io(&path, e))?
+            .is_file()
+        {
+            return Err(Error::InvalidRecoveredFile {
+                path,
+                reason: "not a regular file".to_owned(),
+            });
+        }
+        files.push((hash, path));
+    }
+    files.sort_by_key(|(h, _)| *h);
+    let (mut bodies, mut report) = (HashMap::new(), RecoveredReport::default());
+    for (hash, path) in files {
+        let bytes = fs::read(&path).map_err(|e| Error::io(&path, e))?;
+        if body_hash(&bytes) != hash {
+            report.hash_mismatch += 1;
+        } else if !expected_hashes.contains(&hash) {
+            report.unexpected += 1;
+        } else {
+            report.used += 1;
+            bodies.insert(hash, bytes);
+        }
+    }
+    Ok((bodies, report))
+}
+
+fn load_cached_bodies(dir: &Path) -> Result<BodyMap, Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(Error::io(dir, e)),
+    };
+    let mut bodies = HashMap::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(dir, e))?;
+        let name = entry.file_name();
+        let Some(hash) = name
+            .to_str()
+            .filter(|s| !s.starts_with('.'))
+            .and_then(parse_hex32)
+        else {
+            continue;
+        };
+        let bytes = fs::read(entry.path()).map_err(|e| Error::io(entry.path(), e))?;
+        if body_hash(&bytes) == hash {
+            bodies.insert(hash, bytes);
+        }
+    }
+    Ok(bodies)
+}
+
+fn persist_body(dir: &Path, hash: [u8; 32], body: &[u8]) -> Result<(), Error> {
+    let target = dir.join(hex::encode(hash));
+    if target.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|e| Error::io(&target, e))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".body.")
+        .tempfile_in(dir)
+        .map_err(|e| Error::io(&target, e))?;
+    tmp.write_all(body).map_err(|e| Error::io(&target, e))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| Error::io(&target, e))?;
+    tmp.persist(&target)
+        .map_err(|e| Error::io(&target, e.error))?;
+    batch::sync_dir(dir).map_err(|e| Error::io(&target, e))
+}
+
+fn read_checked_set(
+    path: &Path,
+    file_seq: u64,
+    magic: u32,
+    repo_name: &str,
+) -> Result<CapturedSet, Error> {
+    let set = read_captured_set(path)?;
+    if set.sequence != file_seq {
+        return Err(Error::CapturedSequenceMismatch {
+            path: path.to_path_buf(),
+            expected: file_seq,
+            found: set.sequence,
+        });
+    }
+    if set.network_magic != magic {
+        return Err(Error::NetworkMismatch {
+            repository: repo_name.to_owned(),
+            expected: u64::from(magic),
+            found: u64::from(set.network_magic),
+        });
+    }
+    Ok(set)
+}
+
+/// Run the whole-history `cardano.anchors` backfill into `repo`.
+pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error> {
+    let repo_name = repo.name();
+    let cap_dir = captured_dir(&options.work_dir);
+    let captured_list = list_captured_sets(&cap_dir)?;
+    let Some(&(guard_seq, ref guard_path)) = captured_list.first() else {
+        return Err(Error::NoCapturedSet { dir: cap_dir });
+    };
+    if let Some(recorded) = read_repository_marker(&repository_marker_path(&options.work_dir))? {
+        if recorded != repo_name {
+            return Err(Error::RepositoryMismatch {
+                dir: cap_dir,
+                recorded,
+                target: repo_name,
+            });
+        }
+    }
+    let captured_e = read_checked_set(guard_path, guard_seq, options.network_magic, &repo_name)?;
+
+    if !fs::metadata(&options.sets_dir)
+        .map_err(|e| Error::io(&options.sets_dir, e))?
+        .is_dir()
+    {
+        return Err(Error::io(
+            &options.sets_dir,
+            io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+        ));
+    }
+    let mut given = BTreeMap::new();
+    for (file_seq, path) in list_captured_sets(&options.sets_dir)? {
+        if file_seq <= guard_seq {
+            given.insert(
+                file_seq,
+                read_checked_set(&path, file_seq, options.network_magic, &repo_name)?,
+            );
+        }
+    }
+    let given_e = given
+        .get(&guard_seq)
+        .ok_or_else(|| Error::MissingGuardSet {
+            dir: options.sets_dir.clone(),
+            sequence: guard_seq,
+        })?;
+    if let Some(difference) = first_set_difference(&captured_e, given_e) {
+        return Err(Error::GuardSetMismatch {
+            sequence: guard_seq,
+            difference,
+        });
+    }
+    let Some(first) = given
+        .range(..guard_seq)
+        .find(|(_, s)| !s.is_empty())
+        .map(|(&seq, _)| seq)
+    else {
+        return Err(Error::NoBackfillSets {
+            sequence: guard_seq,
+        });
+    };
+    for seq in first..=guard_seq {
+        if !given.contains_key(&seq) {
+            return Err(Error::SetGap {
+                dir: options.sets_dir.clone(),
+                missing: seq,
+                first,
+                end: guard_seq,
+            });
+        }
+    }
+
+    let publish_sets: Vec<CapturedSet> = (first..guard_seq)
+        .map(|s| given.remove(&s).unwrap())
+        .collect();
+    let last_seq = guard_seq - 1;
+    let all_expected: BTreeSet<[u8; 32]> = publish_sets
+        .iter()
+        .flat_map(|s| Kind::ALL.into_iter().flat_map(|k| s.of(k).keys().copied()))
+        .collect();
+    let (recovered_bodies, recovered_report) = match &options.recovered_dir {
+        Some(dir) => load_recovered(dir, &all_expected)?,
+        None => (HashMap::new(), RecoveredReport::default()),
+    };
+
+    let mut latest_state = match repo.resolve_latest()? {
+        Some((pulled, first_held)) => {
+            if first_held != first {
+                return Err(Error::LineageStartMismatch {
+                    repository: repo_name,
+                    found: first_held,
+                    expected: first,
+                });
+            }
+            let state = LatestState::from_pulled(pulled, &repo_name)?;
+            let magic = stelae_anchors::read_position(&state.inscription.position)
+                .map_err(|e| Error::profile(&repo_name, state.inscription.sequence, e))?
+                .network_magic;
+            if magic != u64::from(options.network_magic) {
+                return Err(Error::NetworkMismatch {
+                    repository: repo_name,
+                    expected: u64::from(options.network_magic),
+                    found: magic,
+                });
+            }
+            Some(state)
+        }
+        None => None,
+    };
+
+    let jpath = journal_path(&options.work_dir);
+    let journal = read_journal(&jpath)?;
+    if let Some(&bad) = journal
+        .published_sequences
+        .iter()
+        .find(|&&s| s < first || s >= guard_seq)
+    {
+        return Err(Error::BackfillJournal {
+            path: jpath,
+            reason: format!("journal records sequence {bad}, outside {first}..={last_seq}"),
+        });
+    }
+    let last_journaled = journal.published_sequences.iter().next_back().copied();
+    let held_latest = latest_state.as_ref().map(|s| s.inscription.sequence);
+    if let Some(j) = last_journaled {
+        if held_latest.is_none_or(|l| l < j) {
+            return Err(Error::BackfillJournal {
+                path: jpath,
+                reason: format!(
+                    "journal records sequence {j}, but repository latest is {held_latest:?}"
+                ),
+            });
+        }
+    }
+
+    let resume_start = last_journaled.map_or(first, |s| s + 1);
+    let gather_start = resume_start.max(held_latest.map_or(first, |l| l + 1));
+    let bdir = bodies_dir(&options.work_dir);
+    let mut fetched_bodies = load_cached_bodies(&bdir)?;
+    let journal_writer = Arc::new(Mutex::new(JournalWriter::open(&jpath)?));
+
+    let mut fetch_report = FetchReport::default();
+    if gather_start < guard_seq {
+        let mut by_target: BTreeMap<(Kind, [u8; 32]), BTreeSet<String>> = BTreeMap::new();
+        for set in publish_sets.iter().filter(|s| s.sequence >= gather_start) {
+            for kind in Kind::ALL {
+                for (&hash, urls) in set.of(kind) {
+                    let have = recovered_bodies.contains_key(&hash)
+                        || fetched_bodies
+                            .get(&hash)
+                            .is_some_and(|b| b.len() <= fetch::max_bytes(kind));
+                    if !have {
+                        by_target
+                            .entry((kind, hash))
+                            .or_default()
+                            .extend(urls.iter().cloned());
+                    }
+                }
+            }
+        }
+        let targets: Vec<Target> = by_target
+            .into_iter()
+            .map(|((kind, hash), urls)| Target {
+                kind,
+                hash,
+                urls: urls.into_iter().collect(),
+            })
+            .collect();
+        if targets
+            .iter()
+            .any(|t| t.urls.iter().any(|u| !journal.attempted_urls.contains(u)))
+        {
+            let (obs_bodies, obs_journal) = (bdir.clone(), journal_writer.clone());
+            let fetcher = options
+                .fetcher
+                .with_cancel(options.cancel.clone())
+                .with_observer(Arc::new(move |event| match event {
+                    FetchEvent::Body { hash, body } => persist_body(&obs_bodies, hash, body),
+                    FetchEvent::UrlAttempted { url } => obs_journal
+                        .lock()
+                        .expect("journal lock")
+                        .append(&JournalLine::Url {
+                            url: url.to_owned(),
+                        }),
+                }));
+            fetcher.mark_attempted(journal.attempted_urls.iter().cloned());
+            let out = fetcher.fetch(&targets)?;
+            fetch_report = out.report;
+            for kind in Kind::ALL {
+                for (&hash, body) in out.bodies.of(kind) {
+                    fetched_bodies.entry(hash).or_insert_with(|| body.clone());
+                }
+            }
+        }
+    }
+
+    let mut fetched_usable = BTreeSet::new();
+    for set in &publish_sets {
+        for kind in Kind::ALL {
+            for hash in set.of(kind).keys() {
+                if !recovered_bodies.contains_key(hash)
+                    && fetched_bodies
+                        .get(hash)
+                        .is_some_and(|b| b.len() <= fetch::max_bytes(kind))
+                {
+                    fetched_usable.insert(*hash);
+                }
+            }
+        }
+    }
+
+    let (mut sequences_written, mut sequences_resumed) = (0u64, resume_start.saturating_sub(first));
+    let mut last_kinds = None;
+    for set in publish_sets.iter().filter(|s| s.sequence >= resume_start) {
+        if options.cancel.is_cancelled() {
+            return Err(Error::FetchCancelled);
+        }
+        let seq_report = publish_one(repo, set, &mut latest_state, &mut |s, carried| {
+            let mut extra = Bodies::default();
+            for kind in Kind::ALL {
+                for hash in s.of(kind).keys().filter(|h| carried.get(kind, h).is_none()) {
+                    if let Some(body) = recovered_bodies.get(hash).or_else(|| {
+                        fetched_bodies
+                            .get(hash)
+                            .filter(|b| b.len() <= fetch::max_bytes(kind))
+                    }) {
+                        extra.insert(kind, *hash, body.clone());
+                    }
+                }
+            }
+            Ok((extra, FetchReport::default()))
+        })?;
+        journal_writer
+            .lock()
+            .expect("journal lock")
+            .append(&JournalLine::Sequence {
+                sequence: set.sequence,
+            })?;
+        seq_report.log(&repo_name);
+        match seq_report.action {
+            Action::Published
+            | Action::FinishedTip
+            | Action::AcceptedHeld { latest_moved: true } => {
+                sequences_written += 1;
+            }
+            Action::AcceptedHeld {
+                latest_moved: false,
+            } => sequences_resumed += 1,
+        }
+        if set.sequence == last_seq {
+            last_kinds = Some([seq_report.pools, seq_report.dreps, seq_report.proposals]);
+        }
+    }
+
+    let [pools, dreps, proposals] = match last_kinds {
+        Some(kinds) => kinds,
+        None => {
+            let last_set = publish_sets.last().expect("non-empty publish_sets");
+            let held = repo
+                .pull_sequence(last_seq)?
+                .ok_or_else(|| Error::MissingHeld {
+                    repository: repo_name.clone(),
+                    latest: latest_state
+                        .as_ref()
+                        .map_or(last_seq, |s| s.inscription.sequence),
+                    sequence: last_seq,
+                })?;
+            let cov = validate_held(
+                &held,
+                last_seq,
+                u64::from(options.network_magic),
+                None,
+                &last_set.expected(),
+                &repo_name,
+            )?;
+            Kind::ALL.map(|k| KindReport {
+                expected: cov.of(k).expected,
+                present: cov.of(k).present,
+                carried_over: 0,
+            })
+        }
+    };
+    if bdir.exists() {
+        let _ = fs::remove_dir_all(&bdir);
+    }
+
+    let report = BackfillReport {
+        first_sequence: first,
+        last_sequence: last_seq,
+        sequences_written,
+        sequences_resumed,
+        pools,
+        dreps,
+        proposals,
+        bodies_from_recovered: recovered_report.used,
+        bodies_from_fetching: fetched_usable.len() as u64,
+        recovered: recovered_report,
+        fetch: fetch_report,
+    };
+    info!(
+        first_sequence = report.first_sequence,
+        last_sequence = report.last_sequence,
+        sequences_written = report.sequences_written,
+        sequences_resumed = report.sequences_resumed,
+        bodies_from_recovered = report.bodies_from_recovered,
+        bodies_from_fetching = report.bodies_from_fetching,
+        "anchors backfill finished"
+    );
+    Ok(report)
+}

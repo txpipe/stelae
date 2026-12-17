@@ -151,6 +151,17 @@ pub struct FetchOutput {
     pub attempted_urls: Vec<String>,
 }
 
+/// Incremental event emitted while fetching so a resumable caller can persist
+/// verified bodies and tried URLs before the pass ends.
+#[derive(Debug, Clone, Copy)]
+pub enum FetchEvent<'a> {
+    Body { hash: [u8; 32], body: &'a [u8] },
+    UrlAttempted { url: &'a str },
+}
+
+/// Observer invoked as bodies are verified and URLs finish being tried.
+pub type FetchObserver = Arc<dyn Fn(FetchEvent<'_>) -> Result<(), Error> + Send + Sync>;
+
 /// Test-only DNS lookup callback.
 #[cfg(any(test, feature = "testing"))]
 pub type DnsLookupFn = Arc<dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync>;
@@ -299,6 +310,7 @@ pub struct Fetcher {
     config: AnchorsFetchConfig,
     request_timeout: Duration,
     cancel: Option<CancellationToken>,
+    observer: Option<FetchObserver>,
     resolver: PublicDnsResolver,
     client: Mutex<Option<reqwest::Client>>,
     session: Arc<Mutex<SessionState>>,
@@ -311,6 +323,7 @@ impl Fetcher {
             config,
             request_timeout: REQUEST_TIMEOUT,
             cancel: None,
+            observer: None,
             resolver: PublicDnsResolver::default(),
             client: Mutex::new(None),
             session: Arc::new(Mutex::new(SessionState {
@@ -329,6 +342,12 @@ impl Fetcher {
 
     pub fn with_cancel(mut self, cancel: CancellationToken) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// Observe verified bodies and finished URL attempts as they happen.
+    pub fn with_observer(mut self, observer: FetchObserver) -> Self {
+        self.observer = Some(observer);
         self
     }
 
@@ -466,6 +485,7 @@ impl Fetcher {
             }
         }
 
+        let abort = CancellationToken::new();
         let ctx = Arc::new(FetchContext {
             client: self.client()?,
             gateways: self.config.gateways.clone(),
@@ -476,6 +496,8 @@ impl Fetcher {
             session: self.session.clone(),
             expected_by_hash,
             candidate_max_bytes,
+            observer: self.observer.clone(),
+            abort: abort.clone(),
             progress: Mutex::new(FetchProgress::default()),
         });
 
@@ -490,13 +512,16 @@ impl Fetcher {
         let mut cancelled = false;
         let mut task_error: Option<tokio::task::JoinError> = None;
         loop {
-            let next = match &self.cancel {
-                Some(token) => tokio::select! {
-                    biased;
-                    _ = token.cancelled() => { cancelled = true; None }
-                    res = timeout_at(deadline_at, tasks.join_next()) => Some(res),
-                },
-                None => Some(timeout_at(deadline_at, tasks.join_next()).await),
+            let next = tokio::select! {
+                biased;
+                _ = abort.cancelled() => None,
+                _ = async {
+                    match &self.cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => { cancelled = true; None }
+                res = timeout_at(deadline_at, tasks.join_next()) => Some(res),
             };
             match next {
                 None => break,
@@ -547,6 +572,9 @@ impl Fetcher {
             }
         }
 
+        if let Some(err) = progress.observer_error {
+            return Err(err);
+        }
         if cancelled {
             return Err(Error::FetchCancelled);
         }
@@ -584,6 +612,7 @@ struct FetchProgress {
     failures: FailureCounts,
     attempted_urls: Vec<String>,
     found_bodies: HashMap<[u8; 32], Vec<u8>>,
+    observer_error: Option<Error>,
 }
 
 struct FetchContext {
@@ -596,13 +625,33 @@ struct FetchContext {
     session: Arc<Mutex<SessionState>>,
     expected_by_hash: HashMap<[u8; 32], Vec<Kind>>,
     candidate_max_bytes: HashMap<String, usize>,
+    observer: Option<FetchObserver>,
+    abort: CancellationToken,
     progress: Mutex<FetchProgress>,
+}
+
+fn emit_event(ctx: &FetchContext, event: FetchEvent<'_>) -> bool {
+    let Some(observer) = &ctx.observer else {
+        return true;
+    };
+    if let Err(err) = observer(event) {
+        let mut progress = ctx.progress.lock().expect("progress lock");
+        if progress.observer_error.is_none() {
+            progress.observer_error = Some(err);
+        }
+        ctx.abort.cancel();
+        return false;
+    }
+    true
 }
 
 async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
     let kind_limit = max_bytes(target.kind);
 
     for raw_url in &target.urls {
+        if ctx.abort.is_cancelled() {
+            return;
+        }
         {
             let progress = ctx.progress.lock().expect("progress lock");
             if progress
@@ -623,16 +672,19 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
             continue;
         }
         let (urls, report_last) = match resolve_candidates(raw_url, &ctx.gateways) {
-            ResolvedUrl::Refused => {
-                let mut progress = ctx.progress.lock().expect("progress lock");
-                progress.failures.record(FailureCause::RefusedAddress);
-                progress.attempted_urls.push(raw_url.clone());
-                continue;
-            }
-            ResolvedUrl::NoGateways => {
-                let mut progress = ctx.progress.lock().expect("progress lock");
-                progress.failures.record(FailureCause::Connection);
-                progress.attempted_urls.push(raw_url.clone());
+            other @ (ResolvedUrl::Refused | ResolvedUrl::NoGateways) => {
+                let cause = match other {
+                    ResolvedUrl::Refused => FailureCause::RefusedAddress,
+                    _ => FailureCause::Connection,
+                };
+                {
+                    let mut progress = ctx.progress.lock().expect("progress lock");
+                    progress.failures.record(cause);
+                    progress.attempted_urls.push(raw_url.clone());
+                }
+                if !emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url }) {
+                    return;
+                }
                 continue;
             }
             ResolvedUrl::Candidates { urls, report_last } => (urls, report_last),
@@ -641,6 +693,9 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
         let mut reported = None;
         let mut tried_any = false;
         for candidate in urls {
+            if ctx.abort.is_cancelled() {
+                return;
+            }
             let candidate_key = candidate_dedup_key(&candidate);
             let fetch_limit = ctx
                 .candidate_max_bytes
@@ -660,9 +715,21 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
                 Ok(body) => {
                     let actual = body_hash(&body);
                     if actual == target.hash && body.len() <= kind_limit {
-                        let mut progress = ctx.progress.lock().expect("progress lock");
-                        progress.found_bodies.entry(actual).or_insert(body);
-                        progress.attempted_urls.push(raw_url.clone());
+                        if !emit_event(
+                            &ctx,
+                            FetchEvent::Body {
+                                hash: actual,
+                                body: &body,
+                            },
+                        ) {
+                            return;
+                        }
+                        {
+                            let mut progress = ctx.progress.lock().expect("progress lock");
+                            progress.found_bodies.entry(actual).or_insert(body);
+                            progress.attempted_urls.push(raw_url.clone());
+                        }
+                        emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url });
                         return;
                     }
                     let oversize_for_kind = body.len() > kind_limit;
@@ -671,6 +738,15 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
                         .get(&actual)
                         .is_some_and(|ks| ks.iter().any(|&k| body.len() <= max_bytes(k)))
                     {
+                        if !emit_event(
+                            &ctx,
+                            FetchEvent::Body {
+                                hash: actual,
+                                body: &body,
+                            },
+                        ) {
+                            return;
+                        }
                         ctx.progress
                             .lock()
                             .expect("progress lock")
@@ -699,12 +775,17 @@ async fn fetch_target(ctx: Arc<FetchContext>, target: Target) {
             }
         }
         if tried_any || reported.is_some() {
-            let mut progress = ctx.progress.lock().expect("progress lock");
-            if tried_any {
-                progress.attempted_urls.push(raw_url.clone());
+            {
+                let mut progress = ctx.progress.lock().expect("progress lock");
+                if tried_any {
+                    progress.attempted_urls.push(raw_url.clone());
+                }
+                if let Some(cause) = reported {
+                    progress.failures.record(cause);
+                }
             }
-            if let Some(cause) = reported {
-                progress.failures.record(cause);
+            if tried_any && !emit_event(&ctx, FetchEvent::UrlAttempted { url: raw_url }) {
+                return;
             }
         }
     }
