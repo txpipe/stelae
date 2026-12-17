@@ -201,6 +201,9 @@ anchors:
     artifact: ""
     # Deliberate re-run counter, as `run` above.
     run: ""
+    # Publish through this sequence (inclusive) when `anchors/captured/` is
+    # empty; null guards against the live publisher's oldest captured set.
+    through: null
     # Plain HTTP when pulling the artifact; null takes `insecure` above.
     insecure: null
     # Secret holding DOLOS_STELAE_REGISTRY_USER and DOLOS_STELAE_REGISTRY_PASSWORD

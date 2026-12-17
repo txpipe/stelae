@@ -424,11 +424,18 @@ pub enum Error {
          backfill runs"
     )]
     NoCapturedSet { dir: PathBuf },
+    #[error(
+        "cannot use --through while captured anchors sets are present in {dir} (oldest captured \
+         sequence is {sequence}): omit --through to guard against it"
+    )]
+    CapturedSetPresent { dir: PathBuf, sequence: u64 },
     #[error("backfill sets in {dir} do not hold captured sequence {sequence}")]
     MissingGuardSet { dir: PathBuf, sequence: u64 },
+    #[error("backfill sets in {dir} do not hold --through sequence {sequence}")]
+    MissingThroughSet { dir: PathBuf, sequence: u64 },
     #[error("backfill set for captured sequence {sequence} differs from the live publisher's: {difference}")]
     GuardSetMismatch { sequence: u64, difference: String },
-    #[error("no non-empty anchors set before captured sequence {sequence}")]
+    #[error("no non-empty anchors set within backfill bound {sequence}")]
     NoBackfillSets { sequence: u64 },
     #[error(
         "gap in backfill sets at {dir}: sequence {missing} is missing between {first} and {end}"

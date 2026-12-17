@@ -184,6 +184,7 @@ adds another Job. To recover, delete the release's backfill Jobs with
 | `anchors.backfill.enabled` | Render the one-off anchors backfill Job; default `false`. Needs `persistence.enabled`, `schedule`, and `suspend: true` |
 | `anchors.backfill.artifact` | Digest-pinned OCI artifact reference (`@sha256:...`) holding `sets/` and `recovered/`; required when enabled |
 | `anchors.backfill.run` | Deliberate re-run counter for the anchors backfill Job; required when enabled |
+| `anchors.backfill.through` | Publish through `<SEQ>` (inclusive) when `anchors/captured/` is empty; `null` guards against the live publisher's oldest captured set |
 | `anchors.backfill.insecure` | Plain HTTP when pulling `anchors.backfill.artifact`; defaults to `insecure` |
 | `anchors.backfill.secretName` | Secret for pulling `anchors.backfill.artifact`; defaults to `publisherSecretName`, `""` pulls anonymously |
 | `anchors.backfill.initImage` | ORAS image (`repository`, `tag`) for the backfill unpack init container |
@@ -376,9 +377,11 @@ and credentials. Its init container runs `oras pull` against that digest and
 unpacks the artifact's `sets/` and `recovered/` directories into
 `/data/anchors-backfill` on `/data`; the main container then runs
 `stelae-publisher anchors backfill --sets /data/anchors-backfill/sets
---recovered /data/anchors-backfill/recovered`. The job opens no Dolos store, so
+--recovered /data/anchors-backfill/recovered` (plus `--through <SEQ>` when
+`anchors.backfill.through` is set). The job opens no Dolos store, so
 it needs no volume beyond the claim, where it reads the live publisher's
-captured set and keeps its resume journal.
+captured set (or verifies it is empty under `anchors.backfill.through`) and keeps
+its resume journal.
 
 - **Single-writer procedure.** The claim is `ReadWriteOnce`, and a Job beside
   the CronJob is a second writer (the chart's own rule). Before enabling

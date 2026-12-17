@@ -169,6 +169,13 @@
                 { "type": "null" }
               ]
             },
+            "through": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "integer", "minimum": 0 },
+                { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
+              ]
+            },
             "insecure": { "type": ["boolean", "null"] },
             "secretName": { "type": ["string", "null"] },
             "initImage": {

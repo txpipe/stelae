@@ -181,7 +181,8 @@ struct AnchorsArgs {
 #[derive(Debug, Subcommand)]
 enum AnchorsCommand {
     /// Seed `cardano/<network>/anchors` from ready-made past expected sets
-    /// up to the sequence before the live publisher's oldest captured set.
+    /// up to the sequence before the live publisher's oldest captured set, or
+    /// through `--through` when `anchors/captured/` is empty.
     Backfill(AnchorsBackfillArgs),
 }
 
@@ -222,6 +223,10 @@ struct AnchorsBackfillArgs {
     /// `[anchors.backfill].deadline_secs`.
     #[arg(long, value_name = "SECS")]
     deadline_secs: Option<u64>,
+    /// Publish through this sequence (inclusive) when `anchors/captured/` is
+    /// empty instead of guarding against a live captured set.
+    #[arg(long, value_name = "SEQ")]
+    through: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -1583,6 +1588,7 @@ fn run_anchors_backfill(
         recovered_dir: args.recovered.clone(),
         work_dir,
         network_magic: genesis.network_magic(),
+        through: args.through,
         fetcher,
         cancel: spawn_exit_watcher()?,
     };
@@ -2360,8 +2366,62 @@ mod tests {
                 assert!(args.repo.is_none());
                 assert!(args.recovered.is_none());
                 assert!(args.deadline_secs.is_none());
+                assert!(args.through.is_none());
             }
             other => panic!("{other:?}"),
+        }
+
+        let through_cli = parse(&[
+            "anchors",
+            "backfill",
+            "--sets",
+            "/sets",
+            "--output-dir",
+            "/out",
+            "--through",
+            "674",
+        ])
+        .unwrap();
+        match through_cli.command {
+            Command::Anchors(AnchorsArgs {
+                command: AnchorsCommand::Backfill(args),
+            }) => assert_eq!(args.through, Some(674)),
+            other => panic!("{other:?}"),
+        }
+
+        let through_zero_cli = parse(&[
+            "anchors",
+            "backfill",
+            "--sets",
+            "/sets",
+            "--output-dir",
+            "/out",
+            "--through",
+            "0",
+        ])
+        .unwrap();
+        match through_zero_cli.command {
+            Command::Anchors(AnchorsArgs {
+                command: AnchorsCommand::Backfill(args),
+            }) => assert_eq!(args.through, Some(0)),
+            other => panic!("{other:?}"),
+        }
+
+        for bad_through in ["-1", "abc"] {
+            assert!(
+                parse(&[
+                    "anchors",
+                    "backfill",
+                    "--sets",
+                    "/sets",
+                    "--output-dir",
+                    "/out",
+                    "--through",
+                    bad_through,
+                ])
+                .is_err(),
+                "{bad_through}"
+            );
         }
 
         let repo_cli = parse(&[
@@ -2403,15 +2463,19 @@ mod tests {
         ])
         .is_err());
 
-        // `run` and `backfill` carry neither --sets nor --recovered.
+        // `run` and `backfill` carry neither --sets, --recovered, nor --through.
         for command in ["run", "backfill"] {
-            for flag in ["--sets", "--recovered"] {
+            for (flag, val) in [
+                ("--sets", "/tmp/dir"),
+                ("--recovered", "/tmp/dir"),
+                ("--through", "674"),
+            ] {
                 let err = parse(&[
                     command,
                     "--repo",
                     "oci://registry.invalid/cardano/preview",
                     flag,
-                    "/tmp/dir",
+                    val,
                 ])
                 .unwrap_err();
                 assert_eq!(
