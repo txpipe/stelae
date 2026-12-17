@@ -168,3 +168,46 @@ freshness:
   # Seconds a run, its retries included, may last before it is marked
   # failed, so one that never starts still fails.
   activeDeadlineSeconds: 600
+
+# Publishing cardano.anchors snapshots alongside Dolos snapshots, plus the
+# one-off job that seeds the historical anchors lineage before live publishing.
+# No value names an export or local file: the chain is the publisher's source.
+anchors:
+  # Enable anchors capture and publishing in dolos.toml ([anchors]).
+  # Enabling this makes the publisher open HTTP(S) connections to arbitrary
+  # public hosts named in on-chain anchor URLs; the fetcher refuses private
+  # addresses.
+  enabled: false
+  # Keep captured sets without starting a lineage on an empty anchors
+  # repository until the backfill has seeded it.
+  backfillRequired: true
+  # Off-chain anchor fetcher settings ([anchors.fetch]). Unset fields leave
+  # the publisher's built-in defaults in place.
+  fetch:
+    # Ordered list of IPFS HTTP(S) gateways (http:// or https://). Null keeps
+    # the publisher's defaults; an explicit empty list disables IPFS fetching.
+    gateways: null
+    # HTTP User-Agent header value. Empty keeps the publisher's default.
+    userAgent: ""
+    # Overall per-run fetch deadline in seconds. Null keeps the publisher's
+    # default.
+    deadlineSecs: null
+  # One-off Job (<network>-anchors-backfill-<run>) that seeds historical
+  # cardano.anchors snapshots from a digest-pinned OCI artifact holding sets/
+  # and recovered/. Needs persistence.enabled, schedule, and suspend: true.
+  backfill:
+    enabled: false
+    # OCI artifact reference pinned by sha256 digest.
+    artifact: ""
+    # Deliberate re-run counter, as `run` above.
+    run: ""
+    # Plain HTTP when pulling the artifact; null takes `insecure` above.
+    insecure: null
+    # Secret holding DOLOS_STELAE_REGISTRY_USER and DOLOS_STELAE_REGISTRY_PASSWORD
+    # for pulling the artifact; null takes `publisherSecretName`, empty pulls
+    # anonymously.
+    secretName: null
+    # Init container image that pulls and unpacks the OCI artifact with oras.
+    initImage:
+      repository: ghcr.io/oras-project/oras
+      tag: v1.3.0

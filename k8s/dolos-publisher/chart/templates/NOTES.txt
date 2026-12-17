@@ -48,3 +48,11 @@ CronJob {{ $.Values.network }}-freshness checks {{ .repo | default $.Values.repo
 started {{ .deadlineHours | int64 }} or more hours ago, or that the check could
 not read it; its log says which.
 {{- end }}{{ end }}
+{{- with .Values.anchors }}{{- with .backfill }}{{ if .enabled }}
+
+Job {{ include "dolos-publisher.anchorsBackfillJobName" $ }} pulls
+{{ .artifact }} and seeds cardano.anchors on claim {{ include "dolos-publisher.claimName" $ }}.
+Follow the run:
+  kubectl -n {{ $.Release.Namespace }} logs -f job/{{ include "dolos-publisher.anchorsBackfillJobName" $ }}
+Once it finishes, set anchors.backfill.enabled to false and clear suspend.
+{{- end }}{{ end }}{{ end }}

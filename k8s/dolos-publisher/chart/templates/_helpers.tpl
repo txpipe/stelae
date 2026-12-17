@@ -6,6 +6,10 @@
 {{ required "network is required" .Values.network }}-publisher
 {{- end -}}
 
+{{- define "dolos-publisher.anchorsBackfillJobName" -}}
+{{ required "network is required" .Values.network }}-anchors-backfill-{{ required "anchors.backfill.run is required when anchors.backfill.enabled is true" .Values.anchors.backfill.run | int64 }}
+{{- end -}}
+
 {{- define "dolos-publisher.configMapName" -}}
 {{ .Release.Name }}-config
 {{- end -}}
@@ -143,5 +147,51 @@ spec:
     - name: {{ .Values.network }}-config
       configMap:
         name: {{ include "dolos-publisher.configMapName" . }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+The [anchors] and [anchors.fetch] sections appended to dolos.toml when any
+anchors setting differs from its default; empty at defaults so the rendered
+ConfigMap stays byte-identical to chart 0.5.
+*/}}
+{{- define "dolos-publisher.anchorsToml" -}}
+{{- $a := .Values.anchors | default dict -}}
+{{- $enabled := $a.enabled | default false -}}
+{{- $backfillRequired := true -}}
+{{- if hasKey $a "backfillRequired" -}}
+{{- if not (kindIs "invalid" $a.backfillRequired) -}}
+{{- $backfillRequired = $a.backfillRequired -}}
+{{- end -}}
+{{- end -}}
+{{- $fetch := $a.fetch | default dict -}}
+{{- $hasGateways := and (hasKey $fetch "gateways") (not (kindIs "invalid" $fetch.gateways)) -}}
+{{- $hasUserAgent := and (hasKey $fetch "userAgent") (not (kindIs "invalid" $fetch.userAgent)) (ne (toString $fetch.userAgent) "") -}}
+{{- $hasDeadline := and (hasKey $fetch "deadlineSecs") (not (kindIs "invalid" $fetch.deadlineSecs)) (ne (toString $fetch.deadlineSecs) "") -}}
+{{- $hasFetch := or $hasGateways $hasUserAgent $hasDeadline -}}
+{{- if or $enabled (not $backfillRequired) $hasFetch -}}
+{{- if regexMatch "(?m)^[ \t]*(\\[anchors(\\.|\\]|[ \t]*\\])|anchors[ \t]*=)" (.Values.dolosToml | default "") -}}
+{{- fail "dolosToml already defines [anchors]; configure anchors through chart values or leave chart anchors values at defaults" -}}
+{{- end }}
+[anchors]
+enabled = {{ $enabled }}
+backfill_required = {{ $backfillRequired }}
+{{- if $hasFetch }}
+
+[anchors.fetch]
+{{- if $hasGateways }}
+{{- $gws := list -}}
+{{- range $fetch.gateways -}}
+{{- $gws = append $gws (toJson .) -}}
+{{- end }}
+gateways = [{{ join ", " $gws }}]
+{{- end }}
+{{- if $hasUserAgent }}
+user_agent = {{ toJson $fetch.userAgent }}
+{{- end }}
+{{- if $hasDeadline }}
+deadline_secs = {{ $fetch.deadlineSecs | int64 }}
+{{- end }}
+{{- end }}
 {{- end -}}
 {{- end -}}

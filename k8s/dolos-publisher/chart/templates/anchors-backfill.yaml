@@ -1,0 +1,163 @@
+{{/*
+One-off Job seeding historical cardano.anchors snapshots from a digest-pinned
+OCI artifact holding sets/ and recovered/. Runs only when
+anchors.backfill.enabled is true, on the kept claim; requires a suspended
+schedule so no publisher Job or CronJob run can start beside it.
+*/}}
+{{- $a := .Values.anchors | default dict -}}
+{{- $ab := $a.backfill | default dict -}}
+{{- if $ab.enabled }}
+{{- if not .Values.persistence.enabled }}
+{{- fail "anchors.backfill.enabled needs persistence.enabled: the backfill reads the live publisher's captured set and keeps its resume journal on the claim" }}
+{{- end }}
+{{- if not .Values.schedule }}
+{{- fail "anchors.backfill.enabled requires schedule and suspend: true: without a schedule the release renders the one-shot publisher Job, which would be a second writer on the ReadWriteOnce claim" }}
+{{- end }}
+{{- if not .Values.suspend }}
+{{- fail "anchors.backfill.enabled with schedule requires suspend: true: the claim is ReadWriteOnce and a Job beside an active CronJob is a second writer" }}
+{{- end }}
+{{- $artifact := required "anchors.backfill.artifact is required when anchors.backfill.enabled is true" $ab.artifact -}}
+{{- $artifactRef := trimPrefix "oci://" $artifact -}}
+{{- $insecure := .Values.insecure -}}
+{{- if not (kindIs "invalid" $ab.insecure) }}{{ $insecure = $ab.insecure }}{{ end -}}
+{{- $secretName := .Values.publisherSecretName -}}
+{{- if hasKey $ab "secretName" -}}
+{{- if not (kindIs "invalid" $ab.secretName) }}{{ $secretName = $ab.secretName }}{{ end -}}
+{{- end -}}
+{{- $initImage := $ab.initImage | default dict -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "dolos-publisher.anchorsBackfillJobName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dolos-publisher.labels" . | nindent 4 }}
+    app.kubernetes.io/component: anchors-backfill
+spec:
+  backoffLimit: {{ .Values.backoffLimit }}
+  podReplacementPolicy: Failed
+  template:
+    metadata:
+      labels:
+        app: {{ .Values.network }}-anchors-backfill
+    spec:
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      initContainers:
+        - name: unpack-anchors-backfill
+          image: {{ required "anchors.backfill.initImage.repository is required" $initImage.repository }}:{{ required "anchors.backfill.initImage.tag is required" $initImage.tag }}
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 65532
+          command: ["/bin/sh", "-eu", "-c"]
+          args:
+            - |
+              dir=/data/anchors-backfill
+              stage=/data/anchors-backfill.tmp
+              rm -rf "$stage"
+              mkdir -p "$stage"
+              {{- if $secretName }}
+              printf '%s' "$DOLOS_STELAE_PASSWORD" | /bin/oras pull --output "$stage"{{- if $insecure }} --plain-http{{- end }} --username "$DOLOS_STELAE_USER" --password-stdin "$1"
+              {{- else }}
+              /bin/oras pull --output "$stage"{{- if $insecure }} --plain-http{{- end }} "$1"
+              {{- end }}
+              test -d "$stage/sets"
+              test -d "$stage/recovered"
+              rm -rf "$dir"
+              mv "$stage" "$dir"
+            - unpack-anchors-backfill
+            - {{ $artifactRef | quote }}
+          env:
+            - name: HOME
+              value: /tmp
+            {{- if $secretName }}
+            - name: DOLOS_STELAE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: DOLOS_STELAE_REGISTRY_USER
+            - name: DOLOS_STELAE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: DOLOS_STELAE_REGISTRY_PASSWORD
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: publisher
+          image: {{ .Values.image.repository }}:{{ required "image.tag is required" .Values.image.tag }}
+          command: ["/usr/local/bin/stelae-publisher"]
+          args:
+            - --config
+            - /etc/publisher/dolos.toml
+            - anchors
+            - backfill
+            - --sets
+            - /data/anchors-backfill/sets
+            - --recovered
+            - /data/anchors-backfill/recovered
+            - --repo
+            - {{ required "repo is required" .Values.repo | quote }}
+            {{- if .Values.insecure }}
+            - --insecure
+            {{- end }}
+            - --concurrency
+            - {{ required "concurrency is required" .Values.concurrency | quote }}
+            {{- if .Values.directS3SecretName }}
+            - --direct-s3-config
+            - /run/direct-s3/direct-s3.json
+            {{- end }}
+          env:
+            - name: DOLOS_STELAE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.publisherSecretName }}
+                  key: DOLOS_STELAE_REGISTRY_USER
+            - name: DOLOS_STELAE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.publisherSecretName }}
+                  key: DOLOS_STELAE_REGISTRY_PASSWORD
+          resources:
+            {{- required "resources is required" .Values.resources | toYaml | nindent 12 }}
+          volumeMounts:
+            {{- if .Values.directS3SecretName }}
+            - name: direct-s3
+              mountPath: /run/direct-s3
+              readOnly: true
+            {{- end }}
+            - name: data
+              mountPath: /data
+            - name: {{ .Values.network }}-config
+              mountPath: /etc/publisher
+      volumes:
+        {{- if .Values.directS3SecretName }}
+        - name: direct-s3
+          secret:
+            secretName: {{ .Values.directS3SecretName | quote }}
+            defaultMode: 0440
+            items:
+              - key: direct-s3.json
+                path: direct-s3.json
+        {{- end }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "dolos-publisher.claimName" . }}
+        - name: {{ .Values.network }}-config
+          configMap:
+            name: {{ include "dolos-publisher.configMapName" . }}
+{{- end }}
