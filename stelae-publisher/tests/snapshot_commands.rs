@@ -1179,6 +1179,7 @@ fn publish_to_directory_writes_validating_anchors_when_enabled() {
     // Enabled in config: two consecutive preview boundaries produce validating
     // epoch-1 and epoch-2 snapshots in `<root>/anchors`.
     node.anchors.enabled = true;
+    node.anchors.backfill_required = false;
     let config = node.write_config();
 
     let out_1 = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
@@ -1242,6 +1243,7 @@ fn publish_backfill_and_run_print_anchors_failure_summary_and_exit_zero() {
 
     let mut fixture = Fixture::published();
     fixture.node.anchors.enabled = true;
+    fixture.node.anchors.backfill_required = false;
     let config = fixture.node.write_config();
 
     let registry = tempfile::tempdir().unwrap();
@@ -1325,5 +1327,280 @@ fn publish_backfill_and_run_print_anchors_failure_summary_and_exit_zero() {
     assert!(
         run_stdout.contains("anchors: 0 sequences published, 1 failure (last:"),
         "{run_stdout}"
+    );
+}
+
+#[test]
+fn anchors_backfill_cli_opens_no_dolos_store_and_live_publish_follows_it() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use stelae::{dir::SnapshotDir, SnapshotReader as _};
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Expected, Kind};
+    use stelae_cardano::anchors::{
+        captured_path, directory_work_dir, read_captured_set, write_captured_set, CapturedSet,
+    };
+
+    // Advance a preview node to boundary 2; enable anchors with default
+    // `backfill_required = true` and publish to a directory root so it captures
+    // epoch-2 without publishing anchors yet.
+    let mut node = Node::new();
+    let (genesis, first) = node.replay_to_the_first_boundary();
+    let root = node.path().join("root");
+    publish_into(&node, &genesis, &root);
+    node.replay_to_the_second_boundary(&genesis, &first);
+
+    node.anchors.enabled = true;
+    assert!(node.anchors.backfill_required);
+    let live_config = node.write_config();
+
+    let guarded = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&live_config)
+        .args(["publish", "--output-dir"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(code(&guarded), 0, "{}", stderr_words(&guarded));
+    let guarded_stdout = String::from_utf8_lossy(&guarded.stdout);
+    assert!(
+        guarded_stdout.contains("anchors: 0 sequences published, 0 failures"),
+        "{guarded_stdout}"
+    );
+    assert!(SnapshotDir::open(root.join("anchors"))
+        .unwrap()
+        .pull_latest(&AnchorsProfile)
+        .is_err());
+
+    // Copy ONLY the captured set into a separate storage path with NO Dolos store,
+    // proving `stelae-publisher anchors backfill` opens no Dolos store.
+    let live_work = directory_work_dir(&node.config.storage.path, &root);
+    let captured_2 = read_captured_set(&captured_path(&live_work, 2)).unwrap();
+
+    let storeless_dir = tempfile::tempdir().unwrap();
+    let storeless_storage = storeless_dir.path().join("no-dolos-store");
+    let storeless_config = storeless_dir.path().join("dolos.toml");
+    std::fs::write(
+        &storeless_config,
+        format!(
+            "compatibility = \"v2-beta.1\"\n[chain]\nprotocol = \"cardano\"\nnetwork = \"preview\"\n\
+             [storage]\npath = {:?}\n",
+            storeless_storage.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let storeless_work = directory_work_dir(&storeless_storage, &root);
+    write_captured_set(&captured_path(&storeless_work, 2), &captured_2).unwrap();
+
+    let sets_dir = storeless_dir.path().join("sets");
+    let rec_dir = storeless_dir.path().join("recovered");
+    std::fs::create_dir_all(&sets_dir).unwrap();
+    std::fs::create_dir_all(&rec_dir).unwrap();
+
+    let hex32 = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let rec_body = br#"{"name":"cli-recovered-pool"}"#.to_vec();
+    let rec_hash = body_hash(&rec_body);
+    let extra_hash = body_hash(b"cli-unexpected");
+    let mismatch_hash = body_hash(b"cli-mismatch");
+    std::fs::write(rec_dir.join(hex32(rec_hash)), &rec_body).unwrap();
+    std::fs::write(rec_dir.join(hex32(extra_hash)), b"cli-unexpected").unwrap();
+    std::fs::write(rec_dir.join(hex32(mismatch_hash)), b"wrong-bytes").unwrap();
+
+    let set_1 = CapturedSet {
+        network_magic: captured_2.network_magic,
+        sequence: 1,
+        pools: BTreeMap::from([(rec_hash, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&sets_dir.join("1.json"), &set_1).unwrap();
+    write_captured_set(&sets_dir.join("2.json"), &captured_2).unwrap();
+
+    let bf = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&storeless_config)
+        .args(["anchors", "backfill", "--sets"])
+        .arg(&sets_dir)
+        .arg("--recovered")
+        .arg(&rec_dir)
+        .arg("--output-dir")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(code(&bf), 0, "{}", stderr_words(&bf));
+    let bf_stdout = String::from_utf8_lossy(&bf.stdout);
+    assert!(
+        bf_stdout.contains("anchors backfill: epoch-1 to epoch-1, 1 sequence written, 0 resumed"),
+        "{bf_stdout}"
+    );
+    assert!(
+        bf_stdout.contains("last sequence (epoch-1): pools 1/1, dreps 0/0, proposals 0/0"),
+        "{bf_stdout}"
+    );
+    assert!(
+        bf_stdout.contains("bodies: 1 from recovered, 0 from fetching"),
+        "{bf_stdout}"
+    );
+    assert!(
+        bf_stdout.contains("recovered files: 1 used, 1 hash mismatch, 1 unexpected"),
+        "{bf_stdout}"
+    );
+
+    // Directory layout seeded with epoch-1 by `anchors backfill`; verify snapshot
+    // 1.
+    let dir = SnapshotDir::open(root.join("anchors")).unwrap();
+    let snap_1 = dir.pull_sequence(&AnchorsProfile, 1).unwrap();
+    assert!(validate(&snap_1, &set_1.expected()).unwrap().is_valid());
+    assert_eq!(
+        bodies_of(&snap_1).unwrap().get(Kind::Pool, &rec_hash),
+        Some(rec_body.as_slice())
+    );
+    assert_eq!(snap_1.read_inscription().unwrap().previous, None);
+    assert_eq!(
+        dir.pull_latest(&AnchorsProfile)
+            .unwrap()
+            .read_inscription()
+            .unwrap()
+            .sequence,
+        1
+    );
+
+    // Now exercise `run` -> `anchors backfill` -> `run` over a loopback registry:
+    // 1. `run` with anchors disabled publishes Dolos 1.
+    // 2. `run` with default `backfill_required = true` publishes Dolos 2, captures
+    //    anchors 1.json and 2.json, and publishes 0 anchors.
+    // 3. `anchors backfill --repo` (with NO Dolos store) seeds epoch-1.
+    // 4. `run` drains captured 2.json onto epoch-1.
+    let chain = stelae_cardano::testing::chain::Chain::delegating(4, &[]);
+    let mut reg_node = chain.node();
+    let download = chain.write_immutable(&reg_node);
+    let registry_dir = tempfile::tempdir().unwrap();
+    let loopback = Loopback::serve(registry_dir.path()).unwrap();
+    let repo_url = loopback.repository("cardano/cli-bf");
+    let blocks_scratch = tempfile::tempdir().unwrap();
+    chain.seal_blocks(
+        &open_repository(
+            &loopback.repository("cardano/cli-bf/blocks"),
+            blocks_scratch.path(),
+        ),
+        3,
+    );
+    let known = stelae_cardano::config::mithril_source(&Node::new().config, None, None).unwrap();
+
+    let run_cli = |cfg: &Path, until: &str| {
+        Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+            .arg("--config")
+            .arg(cfg)
+            .args([
+                "run",
+                "--repo",
+                &repo_url,
+                "--insecure",
+                "--allow-genesis",
+                "--mithril-aggregator",
+                &loopback.aggregator(),
+                "--mithril-genesis-vkey",
+                &known.genesis_vkey,
+                "--download-dir",
+            ])
+            .arg(&download)
+            .args(["--until-epoch", until, "--window", "1", "--skip-validation"])
+            .env_remove("DOLOS_STELAE_USER")
+            .env_remove("DOLOS_STELAE_PASSWORD")
+            .env_remove("DOLOS_STELAE_TOKEN")
+            .output()
+            .unwrap()
+    };
+
+    // Advance Dolos to epoch 2 with anchors off, then enable anchors (default
+    // `backfill_required = true`) and advance to epoch 3 (capturing E = 2 and 3).
+    let off_cfg = reg_node.write_config();
+    let step1 = run_cli(&off_cfg, "2");
+    assert_eq!(code(&step1), 0, "{}", stderr_words(&step1));
+
+    reg_node.anchors.enabled = true;
+    let on_cfg = reg_node.write_config();
+    let step2 = run_cli(&on_cfg, "3");
+    assert_eq!(code(&step2), 0, "{}", stderr_words(&step2));
+    let step2_out = String::from_utf8_lossy(&step2.stdout);
+    assert!(
+        step2_out.contains("anchors: 0 sequences published, 0 failures"),
+        "{step2_out}"
+    );
+
+    // Seed epoch-1 into the registry with `anchors backfill --repo` from a
+    // storage directory that holds no Dolos store (only the captured set for E=2).
+    let reg_cap_2 = read_captured_set(&captured_path(&reg_node.config.storage.path, 2)).unwrap();
+    let reg_storeless_dir = tempfile::tempdir().unwrap();
+    let reg_storeless_storage = reg_storeless_dir.path().join("no-dolos-store");
+    let mut reg_storeless_node = chain.node();
+    reg_storeless_node.config.storage.path = reg_storeless_storage.clone();
+    let reg_storeless_cfg = reg_storeless_node.write_config();
+    write_captured_set(&captured_path(&reg_storeless_storage, 2), &reg_cap_2).unwrap();
+
+    let reg_sets = reg_storeless_dir.path().join("sets");
+    std::fs::create_dir_all(&reg_sets).unwrap();
+    let reg_set_1 = CapturedSet {
+        network_magic: reg_cap_2.network_magic,
+        sequence: 1,
+        pools: BTreeMap::from([(rec_hash, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&reg_sets.join("1.json"), &reg_set_1).unwrap();
+    write_captured_set(&reg_sets.join("2.json"), &reg_cap_2).unwrap();
+
+    let reg_bf = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&reg_storeless_cfg)
+        .args(["anchors", "backfill", "--sets"])
+        .arg(&reg_sets)
+        .arg("--recovered")
+        .arg(&rec_dir)
+        .args(["--repo", &repo_url, "--insecure"])
+        .env_remove("DOLOS_STELAE_USER")
+        .env_remove("DOLOS_STELAE_PASSWORD")
+        .env_remove("DOLOS_STELAE_TOKEN")
+        .output()
+        .unwrap();
+    assert_eq!(code(&reg_bf), 0, "{}", stderr_words(&reg_bf));
+
+    // Rerunning `run` with default `backfill_required = true` now drains captured
+    // epoch-2 and epoch-3 onto backfilled epoch-1.
+    let step4 = run_cli(&on_cfg, "3");
+    assert_eq!(code(&step4), 0, "{}", stderr_words(&step4));
+    let step4_out = String::from_utf8_lossy(&step4.stdout);
+    assert!(
+        step4_out.contains("anchors: 2 sequences published (epoch-3:"),
+        "{step4_out}"
+    );
+
+    let verify_scratch = tempfile::tempdir().unwrap();
+    let anchors_reg = open_repository(
+        &loopback.repository("cardano/cli-bf/anchors"),
+        verify_scratch.path(),
+    );
+    let r1 = anchors_reg.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let r2 = anchors_reg.pull_sequence(&AnchorsProfile, 2).unwrap();
+    let r3 = anchors_reg.pull_sequence(&AnchorsProfile, 3).unwrap();
+    assert!(validate(&r1, &reg_set_1.expected()).unwrap().is_valid());
+    assert!(validate(&r2, &Expected::default()).unwrap().is_valid());
+    assert!(validate(&r3, &Expected::default()).unwrap().is_valid());
+    let ri1 = r1.read_inscription().unwrap();
+    let ri2 = r2.read_inscription().unwrap();
+    let ri3 = r3.read_inscription().unwrap();
+    assert_eq!(ri1.previous, None);
+    assert_eq!(
+        ri2.previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: ri1.digest().unwrap(),
+        })
+    );
+    assert_eq!(
+        ri3.previous,
+        Some(stelae::inscription::Link {
+            sequence: 2,
+            inscription_digest: ri2.digest().unwrap(),
+        })
     );
 }

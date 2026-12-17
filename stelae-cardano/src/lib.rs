@@ -23,7 +23,7 @@ pub use dolos_mithril::MithrilSource;
 pub use dolos_snapshot::{
     facade::{Point, Repository, RestoreInput, Selection, SnapshotRepository, SnapshotSource},
     node::{registry_auth, RegistryAuth},
-    registry::Auth,
+    registry::{Auth, Tuning},
     restore::Source as RestoreSource,
 };
 

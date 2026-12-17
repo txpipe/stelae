@@ -764,6 +764,7 @@ impl backfill::Publish for Repository {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        _backfill_required: bool,
         _fetcher: &stelae_cardano::anchors::fetch::Fetcher,
     ) -> Result<stelae_cardano::anchors::DrainReport, backfill::Error> {
         let remaining = self.anchors_fail_calls.get();
@@ -845,9 +846,11 @@ impl backfill::Publish for Around<'_> {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        backfill_required: bool,
         fetcher: &stelae_cardano::anchors::fetch::Fetcher,
     ) -> Result<stelae_cardano::anchors::DrainReport, backfill::Error> {
-        self.inner.anchors(work_dir, max_sequence, fetcher)
+        self.inner
+            .anchors(work_dir, max_sequence, backfill_required, fetcher)
     }
 
     fn anchors_latest(&self) -> Result<Option<u64>, backfill::Error> {
@@ -1033,6 +1036,7 @@ impl<'a> Rig<'a> {
             },
             anchors: stelae_cardano::config::AnchorsConfig {
                 enabled: calls.anchors_enabled.get(),
+                backfill_required: false,
                 ..Default::default()
             },
         };

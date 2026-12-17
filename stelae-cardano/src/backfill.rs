@@ -385,9 +385,10 @@ pub trait Publish {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        backfill_required: bool,
         fetcher: &anchors::fetch::Fetcher,
     ) -> Result<anchors::DrainReport, Error> {
-        let _ = (work_dir, max_sequence, fetcher);
+        let _ = (work_dir, max_sequence, backfill_required, fetcher);
         Ok(anchors::DrainReport::default())
     }
     /// Latest sequence held by the anchors repository, when known.
@@ -1020,10 +1021,12 @@ impl<W: Workspace> Driver<'_, W> {
         if !self.anchors.enabled {
             return;
         }
-        match self
-            .publish
-            .anchors(&self.batching.storage_path, max_sequence, fetcher)
-        {
+        match self.publish.anchors(
+            &self.batching.storage_path,
+            max_sequence,
+            self.anchors.backfill_required,
+            fetcher,
+        ) {
             Ok(report) => {
                 for sequence in &report.sequences {
                     self.replay.anchors_published(sequence);

@@ -22,7 +22,7 @@ use stelae_cardano::{
     publisher::{self, Destination, PublishOutcome},
     rebuild,
     snapshot::{self, Boundary, Inputs, PlanReport, Published, Verified},
-    Auth, Genesis, Point, RegistryAuth, Repository, RestoreSource, RootConfig, Selection,
+    Auth, Genesis, Point, RegistryAuth, Repository, RestoreSource, RootConfig, Selection, Tuning,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -168,6 +168,60 @@ enum Command {
     /// deadline after each epoch's start says it should be, from the clock
     /// and the registry alone.
     Freshness(FreshnessArgs),
+    /// Manage `cardano.anchors` snapshots.
+    Anchors(AnchorsArgs),
+}
+
+#[derive(Debug, Args)]
+struct AnchorsArgs {
+    #[command(subcommand)]
+    command: AnchorsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum AnchorsCommand {
+    /// Seed `cardano/<network>/anchors` from ready-made past expected sets
+    /// up to the sequence before the live publisher's oldest captured set.
+    Backfill(AnchorsBackfillArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("destination").required(true).args(["output_dir", "repo"])))]
+struct AnchorsBackfillArgs {
+    /// Directory holding one `<sequence>.json` file per epoch in the live
+    /// publisher's captured-set format.
+    #[arg(long, value_name = "DIR")]
+    sets: PathBuf,
+    /// Optional directory of plain anchor files named by their 64-character
+    /// lowercase hexadecimal blake2b-256 hash.
+    #[arg(long, value_name = "DIR")]
+    recovered: Option<PathBuf>,
+    /// Network root on disk: the anchors lineage goes to its `anchors` image
+    /// layout.
+    #[arg(long, value_name = "DIR")]
+    output_dir: Option<PathBuf>,
+    /// Network root in a registry: the anchors lineage goes to its `anchors`
+    /// repository.
+    #[arg(long, value_name = "OCI_URL")]
+    repo: Option<Repository>,
+    /// Direct blob uploads to Zot-compatible S3 storage; JSON config with
+    /// credentials.
+    #[arg(long, value_name = "PATH", requires = "repo")]
+    direct_s3_config: Option<PathBuf>,
+    #[arg(long, action, conflicts_with = "output_dir")]
+    insecure: bool,
+    #[arg(long, value_name = "PATH")]
+    scratch_dir: Option<PathBuf>,
+    #[arg(long, conflicts_with = "output_dir")]
+    concurrency: Option<NonZeroUsize>,
+    /// The largest layer, in MiB, uploaded as one request rather than in
+    /// chunks; 100 MB by default, `0` streams every layer.
+    #[arg(long, value_name = "MIB", requires = "repo")]
+    monolithic_max_mib: Option<u64>,
+    /// Gather deadline in seconds, overriding
+    /// `[anchors.backfill].deadline_secs`.
+    #[arg(long, value_name = "SECS")]
+    deadline_secs: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -1481,6 +1535,64 @@ fn run_rebuild_write(
     Ok(())
 }
 
+fn run_anchors_backfill(
+    config: &RootConfig,
+    anchors_cfg: &config::AnchorsConfig,
+    genesis: &Genesis,
+    args: &AnchorsBackfillArgs,
+    auth: ResolveAuth,
+    observer: &Observer,
+) -> miette::Result<()> {
+    let (repo, work_dir) = match (&args.output_dir, &args.repo) {
+        (Some(path), None) => (
+            anchors::AnchorsRepo::open_directory(path.join(anchors::ANCHORS_REPOSITORY))
+                .into_diagnostic()?,
+            anchors::directory_work_dir(&config.storage.path, path),
+        ),
+        (None, Some(network_root)) => {
+            let scratch = args
+                .scratch_dir
+                .clone()
+                .unwrap_or_else(|| config.storage.path.join("scratch"));
+            let tuning = Tuning {
+                direct_s3: read_direct_s3(args.direct_s3_config.as_deref())?,
+                concurrency: args.concurrency,
+                monolithic_max: monolithic_max(args.monolithic_max_mib),
+            };
+            let repo = anchors::AnchorsRepo::open_registry(
+                network_root,
+                args.insecure,
+                auth()?,
+                scratch,
+                tuning,
+                observer,
+            )
+            .into_diagnostic()?;
+            (repo, config.storage.path.clone())
+        }
+        _ => unreachable!("clap enforces exactly one destination"),
+    };
+
+    let deadline_secs = args
+        .deadline_secs
+        .unwrap_or(anchors_cfg.backfill.deadline_secs);
+    let fetcher = anchors::fetch::Fetcher::new(anchors_cfg.fetch.clone())
+        .with_deadline(Duration::from_secs(deadline_secs));
+    let options = anchors::backfill::Options {
+        sets_dir: args.sets.clone(),
+        recovered_dir: args.recovered.clone(),
+        work_dir,
+        network_magic: genesis.network_magic(),
+        fetcher,
+        cancel: spawn_exit_watcher()?,
+    };
+    let report = anchors::backfill::run(&repo, options).into_diagnostic()?;
+    for line in report.format_lines() {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
@@ -1550,6 +1662,9 @@ fn execute(cli: Cli, env: Env) -> miette::Result<()> {
         Command::Rebuild(args) if args.write => run_rebuild_write(&genesis, &args, &auth),
         Command::Rebuild(args) => run_rebuild(&genesis, &args, &read_auth),
         Command::Freshness(_) => unreachable!("freshness runs before the genesis loads"),
+        Command::Anchors(AnchorsArgs {
+            command: AnchorsCommand::Backfill(args),
+        }) => run_anchors_backfill(&config, &anchors, &genesis, &args, &auth, &observer),
     }
 }
 
@@ -2222,6 +2337,89 @@ mod tests {
                 Some(Path::new("/run/secrets/stelae.toml")),
                 "{command}"
             );
+        }
+    }
+
+    #[test]
+    fn anchors_backfill_parses_and_run_rejects_sets_and_recovered() {
+        let dir_cli = parse(&[
+            "anchors",
+            "backfill",
+            "--sets",
+            "/sets",
+            "--output-dir",
+            "/out",
+        ])
+        .unwrap();
+        match dir_cli.command {
+            Command::Anchors(AnchorsArgs {
+                command: AnchorsCommand::Backfill(args),
+            }) => {
+                assert_eq!(args.sets, PathBuf::from("/sets"));
+                assert_eq!(args.output_dir, Some(PathBuf::from("/out")));
+                assert!(args.repo.is_none());
+                assert!(args.recovered.is_none());
+                assert!(args.deadline_secs.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let repo_cli = parse(&[
+            "anchors",
+            "backfill",
+            "--sets",
+            "/sets",
+            "--recovered",
+            "/recovered",
+            "--repo",
+            "oci://registry.invalid/cardano/preview",
+            "--insecure",
+            "--deadline-secs",
+            "600",
+        ])
+        .unwrap();
+        match repo_cli.command {
+            Command::Anchors(AnchorsArgs {
+                command: AnchorsCommand::Backfill(args),
+            }) => {
+                assert_eq!(args.recovered, Some(PathBuf::from("/recovered")));
+                assert_eq!(args.deadline_secs, Some(600));
+                assert!(args.insecure);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Missing destination or conflicting destinations are refused.
+        assert!(parse(&["anchors", "backfill", "--sets", "/sets"]).is_err());
+        assert!(parse(&[
+            "anchors",
+            "backfill",
+            "--sets",
+            "/sets",
+            "--output-dir",
+            "/out",
+            "--repo",
+            "oci://registry.invalid/cardano/preview",
+        ])
+        .is_err());
+
+        // `run` and `backfill` carry neither --sets nor --recovered.
+        for command in ["run", "backfill"] {
+            for flag in ["--sets", "--recovered"] {
+                let err = parse(&[
+                    command,
+                    "--repo",
+                    "oci://registry.invalid/cardano/preview",
+                    flag,
+                    "/tmp/dir",
+                ])
+                .unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{command} {flag}"
+                );
+            }
         }
     }
 }

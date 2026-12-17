@@ -73,6 +73,7 @@ impl Run {
     fn build(anchors_enabled: bool) -> Self {
         let mut node = CHAIN.node();
         node.anchors.enabled = anchors_enabled;
+        node.anchors.backfill_required = false;
         let download = CHAIN.write_immutable(&node);
         let config = node.write_config();
         let registry = tempfile::tempdir().unwrap();

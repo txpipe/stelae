@@ -396,12 +396,19 @@ impl backfill::Publish for BackfillPublisher<'_> {
         &self,
         work_dir: &Path,
         max_sequence: Option<u64>,
+        backfill_required: bool,
         fetcher: &anchors::fetch::Fetcher,
     ) -> Result<anchors::DrainReport, backfill::Error> {
         let repo = open_anchors_registry(self.config, &self.settings, self.observer)
             .map_err(backfill::Error::caller)?;
-        anchors::publish_pending_through_fetching(&repo, work_dir, max_sequence, fetcher)
-            .map_err(backfill::Error::caller)
+        anchors::publish_pending_through_fetching_guarded(
+            &repo,
+            work_dir,
+            max_sequence,
+            backfill_required,
+            fetcher,
+        )
+        .map_err(backfill::Error::caller)
     }
 
     fn anchors_latest(&self) -> Result<Option<u64>, backfill::Error> {
@@ -517,6 +524,7 @@ pub fn publish_once_with(
     publish_once_inner(
         config,
         anchors.enabled,
+        anchors.backfill_required,
         &fetcher,
         genesis,
         selection,
@@ -544,6 +552,7 @@ pub fn publish_once_with_fetcher(
     publish_once_inner(
         config,
         anchors_enabled,
+        false,
         fetcher,
         genesis,
         selection,
@@ -557,6 +566,7 @@ pub fn publish_once_with_fetcher(
 fn publish_once_inner(
     config: &RootConfig,
     anchors_enabled: bool,
+    backfill_required: bool,
     fetcher: &anchors::fetch::Fetcher,
     genesis: &dolos_core::Genesis,
     selection: dolos_snapshot::facade::Selection,
@@ -606,6 +616,7 @@ fn publish_once_inner(
                         drain_anchors_for_publish(
                             &dir_work,
                             plan.sequence,
+                            backfill_required,
                             fetcher,
                             || {
                                 anchors::AnchorsRepo::open_directory(
@@ -657,6 +668,7 @@ fn publish_once_inner(
                                 &plan,
                                 &snapshot,
                                 &repository,
+                                backfill_required,
                                 fetcher,
                                 || open_anchors_registry(config, &settings, observer),
                                 &mut summary,
@@ -710,6 +722,7 @@ fn publish_once_inner(
                                 drain_anchors_for_publish(
                                     &config.storage.path,
                                     plan.sequence,
+                                    backfill_required,
                                     fetcher,
                                     || open_anchors_registry(config, &settings, observer),
                                     summary,
@@ -788,12 +801,20 @@ fn capture_anchors_for_publish(
 fn drain_anchors_for_publish(
     work_dir: &Path,
     sequence: u64,
+    backfill_required: bool,
     fetcher: &anchors::fetch::Fetcher,
     open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
     summary: &mut anchors::RunSummary,
 ) {
-    let res =
-        open_repo().and_then(|repo| anchors::publish_pending_fetching(&repo, work_dir, fetcher));
+    let res = open_repo().and_then(|repo| {
+        anchors::publish_pending_through_fetching_guarded(
+            &repo,
+            work_dir,
+            None,
+            backfill_required,
+            fetcher,
+        )
+    });
     match res {
         Ok(report) => {
             for seq_report in report.sequences {
@@ -819,6 +840,7 @@ fn publish_anchors_at_held(
     plan: &Plan,
     source: &dyn SnapshotSource,
     network_root: &Repository,
+    backfill_required: bool,
     fetcher: &anchors::fetch::Fetcher,
     open_repo: impl FnOnce() -> Result<anchors::AnchorsRepo, anchors::Error>,
     summary: &mut anchors::RunSummary,
@@ -840,7 +862,13 @@ fn publish_anchors_at_held(
                     summary,
                 );
             }
-            match anchors::publish_pending_fetching(&repo, work_dir, fetcher) {
+            match anchors::publish_pending_through_fetching_guarded(
+                &repo,
+                work_dir,
+                None,
+                backfill_required,
+                fetcher,
+            ) {
                 Ok(report) => {
                     for seq_report in report.sequences {
                         summary.record_published(seq_report);

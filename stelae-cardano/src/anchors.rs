@@ -7,6 +7,7 @@
 //! over still-expected bodies from `latest`, accepting valid held tags, and
 //! finishing interrupted `epoch-N.tip` uploads.
 
+pub mod backfill;
 pub mod fetch;
 
 use std::{
@@ -126,6 +127,18 @@ impl CapturedSet {
             dreps: self.dreps.keys().copied().collect(),
             proposals: self.proposals.keys().copied().collect(),
         }
+    }
+
+    pub fn of(&self, kind: Kind) -> &BTreeMap<[u8; 32], BTreeSet<String>> {
+        match kind {
+            Kind::Pool => &self.pools,
+            Kind::Drep => &self.dreps,
+            Kind::Proposal => &self.proposals,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pools.is_empty() && self.dreps.is_empty() && self.proposals.is_empty()
     }
 }
 
@@ -406,6 +419,39 @@ pub enum Error {
     Fetch(String),
     #[error("fetching anchors cancelled")]
     FetchCancelled,
+    #[error(
+        "no captured anchors set in {dir}: the live publisher must be capturing before the \
+         backfill runs"
+    )]
+    NoCapturedSet { dir: PathBuf },
+    #[error("backfill sets in {dir} do not hold captured sequence {sequence}")]
+    MissingGuardSet { dir: PathBuf, sequence: u64 },
+    #[error("backfill set for captured sequence {sequence} differs from the live publisher's: {difference}")]
+    GuardSetMismatch { sequence: u64, difference: String },
+    #[error("no non-empty anchors set before captured sequence {sequence}")]
+    NoBackfillSets { sequence: u64 },
+    #[error(
+        "gap in backfill sets at {dir}: sequence {missing} is missing between {first} and {end}"
+    )]
+    SetGap {
+        dir: PathBuf,
+        missing: u64,
+        first: u64,
+        end: u64,
+    },
+    #[error("invalid recovered file at {path}: {reason}")]
+    InvalidRecoveredFile { path: PathBuf, reason: String },
+    #[error(
+        "anchors repository {repository} already holds a lineage starting at sequence {found}, \
+         not {expected}"
+    )]
+    LineageStartMismatch {
+        repository: String,
+        found: u64,
+        expected: u64,
+    },
+    #[error("anchors backfill journal at {path}: {reason}")]
+    BackfillJournal { path: PathBuf, reason: String },
 }
 
 impl Error {
@@ -509,7 +555,7 @@ pub fn read_captured_set(path: &Path) -> Result<CapturedSet, Error> {
     })
 }
 
-fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64
         || !s
             .bytes()
@@ -558,7 +604,7 @@ pub fn list_captured_sets(dir: &Path) -> Result<Vec<(u64, PathBuf)>, Error> {
     Ok(sets)
 }
 
-fn read_repository_marker(path: &Path) -> Result<Option<String>, Error> {
+pub(crate) fn read_repository_marker(path: &Path) -> Result<Option<String>, Error> {
     match fs::read_to_string(path) {
         Ok(raw) => {
             let trimmed = raw.trim();
@@ -726,7 +772,7 @@ impl AnchorsRepo {
         pulled.map_err(|e| Error::repo(&self.name(), 0, e))
     }
 
-    fn pull_sequence(&self, sequence: u64) -> Result<Option<PulledSnapshot>, Error> {
+    pub(crate) fn pull_sequence(&self, sequence: u64) -> Result<Option<PulledSnapshot>, Error> {
         let pulled = match self {
             Self::Directory(d) => absent_to_none(d.pull_sequence(&AnchorsProfile, sequence))
                 .map(|o| o.map(PulledSnapshot::Directory)),
@@ -734,6 +780,35 @@ impl AnchorsRepo {
                 .map(|o| o.map(PulledSnapshot::Registry)),
         };
         pulled.map_err(|e| Error::repo(&self.name(), sequence, e))
+    }
+
+    /// Resolve `latest` and return it with the lineage's first sequence.
+    pub(crate) fn resolve_latest(&self) -> Result<Option<(PulledSnapshot, u64)>, Error> {
+        let resolved = match self {
+            Self::Directory(d) => absent_to_none(d.resolve_latest(&AnchorsProfile)).map(|o| {
+                o.map(|s| {
+                    let first = s
+                        .chain()
+                        .expect("resolve_latest populates chain")
+                        .first()
+                        .sequence;
+                    (first, PulledSnapshot::Directory(s))
+                })
+            }),
+            Self::Registry(r) => absent_to_none(r.resolve_latest(&AnchorsProfile)).map(|o| {
+                o.map(|s| {
+                    let first = s
+                        .chain()
+                        .expect("resolve_latest populates chain")
+                        .first()
+                        .sequence;
+                    (first, PulledSnapshot::Registry(s))
+                })
+            }),
+        };
+        resolved
+            .map(|o| o.map(|(first, snap)| (snap, first)))
+            .map_err(|e| Error::repo(&self.name(), 0, e))
     }
 
     fn tip_manifest(&self, sequence: u64) -> Result<Option<Vec<u8>>, Error> {
@@ -794,25 +869,25 @@ fn absent_to_none<T>(res: Result<T, stelae::Error>) -> Result<Option<T>, stelae:
     }
 }
 
-enum PulledSnapshot {
+pub(crate) enum PulledSnapshot {
     Directory(stelae::dir::Snapshot),
     Registry(stelae::oci::Snapshot),
 }
 
 impl PulledSnapshot {
-    fn read_inscription(&self) -> Result<Inscription, stelae::Error> {
+    pub(crate) fn read_inscription(&self) -> Result<Inscription, stelae::Error> {
         match self {
             Self::Directory(s) => s.read_inscription(),
             Self::Registry(s) => s.read_inscription(),
         }
     }
-    fn validate(&self, expected: &Expected) -> Result<Report, stelae_anchors::Error> {
+    pub(crate) fn validate(&self, expected: &Expected) -> Result<Report, stelae_anchors::Error> {
         match self {
             Self::Directory(s) => validate(s, expected),
             Self::Registry(s) => validate(s, expected),
         }
     }
-    fn bodies(&self) -> Result<Bodies, stelae_anchors::Error> {
+    pub(crate) fn bodies(&self) -> Result<Bodies, stelae_anchors::Error> {
         match self {
             Self::Directory(s) => bodies_of(s),
             Self::Registry(s) => bodies_of(s),
@@ -870,14 +945,14 @@ impl SnapshotReader for TipSnapshot<'_> {
     }
 }
 
-struct LatestState {
-    inscription: Inscription,
+pub(crate) struct LatestState {
+    pub(crate) inscription: Inscription,
     snapshot: Option<PulledSnapshot>,
     bodies: Option<Bodies>,
 }
 
 impl LatestState {
-    fn from_pulled(snapshot: PulledSnapshot, repo: &str) -> Result<Self, Error> {
+    pub(crate) fn from_pulled(snapshot: PulledSnapshot, repo: &str) -> Result<Self, Error> {
         let inscription = snapshot
             .read_inscription()
             .map_err(|e| Error::repo(repo, 0, e))?;
@@ -938,7 +1013,7 @@ pub fn publish_pending_through(
     max_sequence: Option<u64>,
     supply: &mut BodyProvider<'_>,
 ) -> Result<DrainReport, Error> {
-    publish_pending_with(repo, work_dir, max_sequence, &mut |set, held| {
+    publish_pending_with(repo, work_dir, max_sequence, false, &mut |set, held| {
         Ok((supply(set, held)?, fetch::FetchReport::default()))
     })
 }
@@ -951,19 +1026,42 @@ pub fn publish_pending_through_fetching(
     max_sequence: Option<u64>,
     fetcher: &fetch::Fetcher,
 ) -> Result<DrainReport, Error> {
-    publish_pending_with(repo, work_dir, max_sequence, &mut |set, held| {
-        let out = fetcher.fetch_missing(set, held)?;
-        Ok((out.bodies, out.report))
-    })
+    publish_pending_through_fetching_guarded(repo, work_dir, max_sequence, false, fetcher)
 }
 
-type ReportedProvider<'a> =
+/// Publish captured sets under `work_dir/anchors/captured/` up to
+/// `max_sequence` (or all when `None`), fetching missing bodies with `fetcher`.
+///
+/// When `backfill_required` is true and the repository is empty, keeps every
+/// captured set in place and publishes nothing so the backfill can still seed
+/// the lineage.
+pub fn publish_pending_through_fetching_guarded(
+    repo: &AnchorsRepo,
+    work_dir: &Path,
+    max_sequence: Option<u64>,
+    backfill_required: bool,
+    fetcher: &fetch::Fetcher,
+) -> Result<DrainReport, Error> {
+    publish_pending_with(
+        repo,
+        work_dir,
+        max_sequence,
+        backfill_required,
+        &mut |set, held| {
+            let out = fetcher.fetch_missing(set, held)?;
+            Ok((out.bodies, out.report))
+        },
+    )
+}
+
+pub(crate) type ReportedProvider<'a> =
     dyn FnMut(&CapturedSet, &Bodies) -> Result<(Bodies, fetch::FetchReport), Error> + 'a;
 
 fn publish_pending_with(
     repo: &AnchorsRepo,
     work_dir: &Path,
     max_sequence: Option<u64>,
+    backfill_required: bool,
     supply: &mut ReportedProvider<'_>,
 ) -> Result<DrainReport, Error> {
     let dir = captured_dir(work_dir);
@@ -998,6 +1096,14 @@ fn publish_pending_with(
         .latest()?
         .map(|s| LatestState::from_pulled(s, &repo_name))
         .transpose()?;
+    if backfill_required && latest.is_none() {
+        info!(
+            repository = %repo_name,
+            pending = eligible.len(),
+            "anchors repository is empty and anchors.backfill_required is true; keeping captured sets"
+        );
+        return Ok(DrainReport::default());
+    }
 
     let mut report = DrainReport::default();
     for (file_seq, path) in &eligible {
@@ -1024,7 +1130,7 @@ fn publish_pending_with(
     Ok(report)
 }
 
-fn publish_one(
+pub(crate) fn publish_one(
     repo: &AnchorsRepo,
     set: &CapturedSet,
     latest: &mut Option<LatestState>,
@@ -1202,7 +1308,7 @@ fn check_validated(
     Ok(report.coverage)
 }
 
-fn validate_held(
+pub(crate) fn validate_held(
     held: &PulledSnapshot,
     sequence: u64,
     network_magic: u64,
