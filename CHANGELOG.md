@@ -2,14 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.0] - 2026-12-17
+
+### 🚀 Features
+
+- Add the stelae-anchors crate (#57)
+- Seal, validate and read snapshots in stelae-anchors (#58)
+- *(cardano)* Publish cardano.anchors snapshots at epoch boundaries (#59)
+- *(cardano)* Fetch off-chain anchor bodies when publishing cardano.anchors (#60)
+- *(cardano)* Add whole-history cardano.anchors backfill command (#61)
+- *(chart)* Add cardano.anchors settings and backfill job to dolos-publisher (#62)
+
+### 📚 Documentation
+
+- Specify ecosystem profiles and the cardano.anchors profile (#56)
+
 ## [0.9.1] - 2026-12-08
 
 ### Build
 
 - Move the Dolos pin to its Pallas 1.5.0-rc.3 build (#52)
 - Move the Dolos pin to its Pallas 1.5.1 build (#53)
-- Refresh dependencies (#55)
+- Refresh dependencies and accept a nightly-only dalek backend advisory (#55)
 - Move the Dolos pin to pick up recent sync fixes (#54)
+
+### Release
+
+- V0.9.1
 
 ## [0.9.0] - 2026-11-22
 
