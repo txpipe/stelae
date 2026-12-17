@@ -4841,6 +4841,133 @@ fn anchors_backfill_through_publishes_inclusive_range_when_captured_is_empty() {
 }
 
 #[test]
+fn anchors_backfill_through_publishes_empty_terminal_set_inclusively() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Kind};
+    use stelae_cardano::anchors::{
+        backfill::{self as anchors_backfill, Options as BackfillOptions},
+        fetch::Fetcher,
+        write_captured_set, AnchorsRepo, CapturedSet,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let body_recovered = br#"{"name":"through-empty-terminal-pool"}"#.to_vec();
+    let h_recovered = body_hash(&body_recovered);
+
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    let sets_dir = root.path().join("sets");
+    let recovered_dir = root.path().join("recovered");
+    let anchors_dir = root.path().join("anchors");
+    std::fs::create_dir_all(&sets_dir).unwrap();
+    std::fs::create_dir_all(&recovered_dir).unwrap();
+    std::fs::write(
+        recovered_dir.join(hex::encode(h_recovered)),
+        &body_recovered,
+    )
+    .unwrap();
+
+    let set_2 = CapturedSet {
+        network_magic: 2,
+        sequence: 2,
+        pools: BTreeMap::from([(h_recovered, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let empty_3 = CapturedSet {
+        network_magic: 2,
+        sequence: 3,
+        pools: BTreeMap::new(),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let empty_4 = CapturedSet {
+        network_magic: 2,
+        sequence: 4,
+        pools: BTreeMap::new(),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let set_5 = CapturedSet {
+        network_magic: 2,
+        sequence: 5,
+        pools: BTreeMap::from([(h_recovered, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    for s in [&set_2, &empty_3, &empty_4, &set_5] {
+        write_captured_set(&sets_dir.join(format!("{}.json", s.sequence)), s).unwrap();
+    }
+
+    let repo = AnchorsRepo::open_directory(&anchors_dir).unwrap();
+    let report = anchors_backfill::run(
+        &repo,
+        BackfillOptions {
+            sets_dir,
+            recovered_dir: Some(recovered_dir),
+            work_dir: work,
+            network_magic: 2,
+            through: Some(4),
+            fetcher: Fetcher::new(Default::default()),
+            cancel: CancellationToken::new(),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(report.first_sequence, 2);
+    assert_eq!(report.last_sequence, 4);
+    assert_eq!(report.sequences_written, 3);
+    assert_eq!(report.sequences_resumed, 0);
+
+    let dir = SnapshotDir::open(&anchors_dir).unwrap();
+    assert!(dir.pull_sequence(&AnchorsProfile, 5).is_err());
+
+    let snap_2 = dir.pull_sequence(&AnchorsProfile, 2).unwrap();
+    let snap_3 = dir.pull_sequence(&AnchorsProfile, 3).unwrap();
+    let snap_4 = dir.pull_sequence(&AnchorsProfile, 4).unwrap();
+    assert!(validate(&snap_2, &set_2.expected()).unwrap().is_valid());
+    assert!(validate(&snap_3, &empty_3.expected()).unwrap().is_valid());
+    assert!(validate(&snap_4, &empty_4.expected()).unwrap().is_valid());
+
+    assert_eq!(
+        bodies_of(&snap_2).unwrap().get(Kind::Pool, &h_recovered),
+        Some(body_recovered.as_slice())
+    );
+    assert_eq!(
+        bodies_of(&snap_4).unwrap().get(Kind::Pool, &h_recovered),
+        None
+    );
+
+    let ins_2 = snap_2.read_inscription().unwrap();
+    let ins_3 = snap_3.read_inscription().unwrap();
+    let ins_4 = snap_4.read_inscription().unwrap();
+    assert_eq!(ins_2.previous, None);
+    assert_eq!(
+        ins_3.previous,
+        Some(stelae::inscription::Link {
+            sequence: 2,
+            inscription_digest: ins_2.digest().unwrap(),
+        })
+    );
+    assert_eq!(
+        ins_4.previous,
+        Some(stelae::inscription::Link {
+            sequence: 3,
+            inscription_digest: ins_3.digest().unwrap(),
+        })
+    );
+    assert_eq!(
+        dir.pull_latest(&AnchorsProfile)
+            .unwrap()
+            .read_inscription()
+            .unwrap()
+            .sequence,
+        4
+    );
+}
+
+#[test]
 fn anchors_backfill_through_refuses_captured_sets_missing_seq_gaps_empty_sets_and_wrong_marker() {
     use std::{
         collections::{BTreeMap, BTreeSet},
