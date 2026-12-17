@@ -30,16 +30,29 @@ item() {
     '
 }
 
-# The Job (or the kind named third) mounts its volume named data read-write
-# at /data, and that volume has the expected source line.
-data_volume() {
-    kind=${3:-Job}
-    mount=$(doc "$kind" "$1" | under volumeMounts | item data)
-    if ! printf '%s\n' "$mount" | grep -Eq '^ +mountPath: /data$' ||
-        printf '%s\n' "$mount" | grep -Fq readOnly; then
-        echo "$1: /data is not the read-write mount of volume data" >&2
+# A named container under containers or initContainers mounts a volume at path
+# (read-write unless "ro" is passed as the 7th argument).
+container_mount() {
+    mount=$(doc "$1" "$2" | under "$3" | item "$4" | under volumeMounts | item "$5")
+    if ! printf '%s\n' "$mount" | grep -Eq "^ +mountPath: $6$"; then
+        echo "$2: $3/$4 does not mount volume $5 at $6" >&2
         exit 1
     fi
+    if [ "${7:-rw}" = "rw" ] && printf '%s\n' "$mount" | grep -Fq readOnly; then
+        echo "$2: $3/$4 mounts volume $5 read-only" >&2
+        exit 1
+    fi
+    if [ "${7:-rw}" = "ro" ] && ! printf '%s\n' "$mount" | grep -Eq '^ +readOnly: true$'; then
+        echo "$2: $3/$4 does not mount volume $5 read-only" >&2
+        exit 1
+    fi
+}
+
+# The Job (or the kind named third) mounts its volume named data read-write
+# at /data in the publisher container, and that volume has the expected source line.
+data_volume() {
+    kind=${3:-Job}
+    container_mount "$kind" "$1" containers publisher data /data rw
     doc "$kind" "$1" | under volumes | item data | grep -Fx "$2"
     if doc "$kind" "$1" | under volumes | item data | grep -Fq readOnly; then
         echo "$1: volume data is read-only at its source" >&2
@@ -641,8 +654,13 @@ printf '%s\n' '- --config' '- /etc/publisher/dolos.toml' '- anchors' '- backfill
     '- --repo' '- "oci://registry.invalid/cardano/preview"' '- --insecure' '- --concurrency' '- "4"' \
     >"$OUT/ab-args-want.txt"
 cmp "$OUT/ab-args.txt" "$OUT/ab-args-want.txt"
+container_mount Job "$OUT/ab.yaml" initContainers unpack-anchors-backfill data /data rw
+container_mount Job "$OUT/ab.yaml" containers publisher data /data rw
+container_mount Job "$OUT/ab.yaml" containers publisher preview-config /etc/publisher rw
 data_volume "$OUT/ab.yaml" '            claimName: publisher-data'
-under volumes <"$OUT/ab.yaml" | grep -Fx '            name: publisher-config'
+doc Job "$OUT/ab.yaml" | under volumes | item data | grep -Fx '          persistentVolumeClaim:'
+doc Job "$OUT/ab.yaml" | under volumes | item preview-config | grep -Fx '          configMap:'
+doc Job "$OUT/ab.yaml" | under volumes | item preview-config | grep -Fx '            name: publisher-config'
 
 # oci:// prefix on artifact is accepted and stripped for oras pull; direct S3
 # and per-artifact TLS/anonymous overrides work as documented.
@@ -658,6 +676,8 @@ if under initContainers <"$OUT/ab-ext.yaml" | grep -Eq -- '--plain-http|DOLOS_ST
 fi
 under containers <"$OUT/ab-ext.yaml" | grep -F -- '--direct-s3-config'
 under containers <"$OUT/ab-ext.yaml" | grep -F 'name: DOLOS_STELAE_USER'
+container_mount Job "$OUT/ab-ext.yaml" containers publisher direct-s3 /run/direct-s3 ro
+doc Job "$OUT/ab-ext.yaml" | under volumes | item direct-s3 | grep -Fx '            secretName: "publisher-direct-s3"'
 
 # Install notes name the backfill job and remind to clear suspend.
 notes --set persistence.enabled=true --set-string 'schedule=0 */6 * * *' --set suspend=true \
@@ -667,14 +687,26 @@ grep -F "Job preview-anchors-backfill-1 pulls" "$OUT/notes-ab.txt"
 grep -F "$DIGEST" "$OUT/notes-ab.txt"
 grep -F "clear suspend" "$OUT/notes-ab.txt"
 
-# Backfill Job refusals: no persistence, active schedule, missing run/artifact.
+# Backfill Job refusals: no persistence, one-shot mode (empty schedule), active schedule.
 if helm template publisher "$CHART" --values "$VALUES" \
     --set anchors.backfill.enabled=true --set anchors.backfill.run=1 \
     --set-string "anchors.backfill.artifact=$ARTIFACT" >"$OUT/invalid.yaml" 2>&1; then
     echo "anchors backfill without persistence was accepted" >&2
     exit 1
 fi
-grep -Fq 'persistence.enabled' "$OUT/invalid.yaml"
+grep -Fq 'anchors.backfill.enabled needs persistence.enabled' "$OUT/invalid.yaml"
+
+for extra in '' '--set suspend=true' '--set anchors.enabled=true --set persistence.existingClaim=mainnet-history --set persistence.size='; do
+    # shellcheck disable=SC2086
+    if helm template publisher "$CHART" --values "$VALUES" \
+        --set persistence.enabled=true $extra \
+        --set anchors.backfill.enabled=true --set anchors.backfill.run=1 \
+        --set-string "anchors.backfill.artifact=$ARTIFACT" >"$OUT/invalid.yaml" 2>&1; then
+        echo "anchors backfill in one-shot mode was accepted ($extra)" >&2
+        exit 1
+    fi
+    grep -Fq 'requires schedule and suspend: true' "$OUT/invalid.yaml"
+done
 
 if helm template publisher "$CHART" --values "$VALUES" \
     --set persistence.enabled=true --set-string 'schedule=0 */6 * * *' \
@@ -695,6 +727,7 @@ for bad_ref in \
         echo "artifact without a valid sha256 digest was accepted: $bad_ref" >&2
         exit 1
     fi
+    grep -Fq 'schema' "$OUT/invalid.yaml"
 done
 
 for bad_yaml in \
@@ -715,8 +748,10 @@ for bad_yaml in \
     'anchors: { backfill: { unknown: 1 } }'; do
     printf '%s\n' "$bad_yaml" >"$OUT/bad-anchors.yaml"
     if helm template publisher "$CHART" --values "$VALUES" \
-        --set persistence.enabled=true --values "$OUT/bad-anchors.yaml" >"$OUT/invalid.yaml" 2>&1; then
+        --set persistence.enabled=true --set-string 'schedule=0 */6 * * *' --set suspend=true \
+        --values "$OUT/bad-anchors.yaml" >"$OUT/invalid.yaml" 2>&1; then
         echo "invalid anchors schema input was accepted: $bad_yaml" >&2
         exit 1
     fi
+    grep -Fq 'schema' "$OUT/invalid.yaml"
 done

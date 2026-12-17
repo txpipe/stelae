@@ -181,7 +181,7 @@ adds another Job. To recover, delete the release's backfill Jobs with
 | `anchors.fetch.gateways` | Ordered list of IPFS HTTP(S) gateways; unset uses publisher defaults, `[]` disables IPFS resolution |
 | `anchors.fetch.userAgent` | HTTP `User-Agent` header for off-chain anchor fetches; empty uses publisher default |
 | `anchors.fetch.deadlineSecs` | Per-run deadline in seconds for off-chain anchor fetches; unset uses publisher default |
-| `anchors.backfill.enabled` | Render the one-off anchors backfill Job; default `false`. Needs `persistence.enabled`, and `suspend: true` with `schedule` |
+| `anchors.backfill.enabled` | Render the one-off anchors backfill Job; default `false`. Needs `persistence.enabled`, `schedule`, and `suspend: true` |
 | `anchors.backfill.artifact` | Digest-pinned OCI artifact reference (`@sha256:...`) holding `sets/` and `recovered/`; required when enabled |
 | `anchors.backfill.run` | Deliberate re-run counter for the anchors backfill Job; required when enabled |
 | `anchors.backfill.insecure` | Plain HTTP when pulling `anchors.backfill.artifact`; defaults to `insecure` |
@@ -389,8 +389,8 @@ captured set and keeps its resume journal.
      suspension of 3 to 9 hours is well inside the freshness alarm's 36 hours.
   3. Enable `anchors.backfill.enabled: true` with `anchors.backfill.artifact`
      and `anchors.backfill.run` (while keeping `suspend: true`; the chart
-     refuses `anchors.backfill.enabled` beside an unsuspended `schedule`, and
-     refuses it without `persistence.enabled`).
+     refuses `anchors.backfill.enabled` without `persistence.enabled`, without
+     `schedule`, or beside an unsuspended `schedule`).
   4. Once the job has ended, set `anchors.backfill.enabled: false` and clear
      `suspend` (`suspend: false`).
 

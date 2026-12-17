@@ -54,5 +54,5 @@ Job {{ include "dolos-publisher.anchorsBackfillJobName" $ }} pulls
 {{ .artifact }} and seeds cardano.anchors on claim {{ include "dolos-publisher.claimName" $ }}.
 Follow the run:
   kubectl -n {{ $.Release.Namespace }} logs -f job/{{ include "dolos-publisher.anchorsBackfillJobName" $ }}
-Once it finishes, set anchors.backfill.enabled to false{{ if $.Values.schedule }} and clear suspend{{ end }}.
+Once it finishes, set anchors.backfill.enabled to false and clear suspend.
 {{- end }}{{ end }}{{ end }}

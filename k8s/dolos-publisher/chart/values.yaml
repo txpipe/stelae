@@ -194,7 +194,7 @@ anchors:
     deadlineSecs: null
   # One-off Job (<network>-anchors-backfill-<run>) that seeds historical
   # cardano.anchors snapshots from a digest-pinned OCI artifact holding sets/
-  # and recovered/. Needs persistence.enabled, and suspend: true with schedule.
+  # and recovered/. Needs persistence.enabled, schedule, and suspend: true.
   backfill:
     enabled: false
     # OCI artifact reference pinned by sha256 digest.

@@ -1,8 +1,8 @@
 {{/*
 One-off Job seeding historical cardano.anchors snapshots from a digest-pinned
 OCI artifact holding sets/ and recovered/. Runs only when
-anchors.backfill.enabled is true, on the kept claim; with a schedule set,
-requires suspend: true so no CronJob run can start beside it.
+anchors.backfill.enabled is true, on the kept claim; requires a suspended
+schedule so no publisher Job or CronJob run can start beside it.
 */}}
 {{- $a := .Values.anchors | default dict -}}
 {{- $ab := $a.backfill | default dict -}}
@@ -10,7 +10,10 @@ requires suspend: true so no CronJob run can start beside it.
 {{- if not .Values.persistence.enabled }}
 {{- fail "anchors.backfill.enabled needs persistence.enabled: the backfill reads the live publisher's captured set and keeps its resume journal on the claim" }}
 {{- end }}
-{{- if and .Values.schedule (not .Values.suspend) }}
+{{- if not .Values.schedule }}
+{{- fail "anchors.backfill.enabled requires schedule and suspend: true: without a schedule the release renders the one-shot publisher Job, which would be a second writer on the ReadWriteOnce claim" }}
+{{- end }}
+{{- if not .Values.suspend }}
 {{- fail "anchors.backfill.enabled with schedule requires suspend: true: the claim is ReadWriteOnce and a Job beside an active CronJob is a second writer" }}
 {{- end }}
 {{- $artifact := required "anchors.backfill.artifact is required when anchors.backfill.enabled is true" $ab.artifact -}}
