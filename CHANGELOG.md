@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.1] - 2026-12-18
+
+### 🚀 Features
+
+- *(anchors)* Add --through to anchors backfill (chart 0.6.1) (#63)
+
 ## [0.10.0] - 2026-12-17
 
 ### 🚀 Features
@@ -16,6 +22,10 @@ All notable changes to this project will be documented in this file.
 ### 📚 Documentation
 
 - Specify ecosystem profiles and the cardano.anchors profile (#56)
+
+### Release
+
+- V0.10.0
 
 ## [0.9.1] - 2026-12-08
 

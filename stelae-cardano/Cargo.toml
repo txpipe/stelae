@@ -7,11 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-stelae = { path = "../stelae", version = "=0.10.0", features = ["oci"] }
-stelae-driver = { path = "../stelae-driver", version = "=0.10.0", features = ["oci"] }
+stelae = { path = "../stelae", version = "=0.10.1", features = ["oci"] }
+stelae-driver = { path = "../stelae-driver", version = "=0.10.1", features = ["oci"] }
 # `hardano`: the host exports each closed epoch from its immutable files.
-stelae-blocks = { path = "../stelae-blocks", version = "=0.10.0", features = ["hardano"] }
-stelae-anchors = { path = "../stelae-anchors", version = "=0.10.0" }
+stelae-blocks = { path = "../stelae-blocks", version = "=0.10.1", features = ["hardano"] }
+stelae-anchors = { path = "../stelae-anchors", version = "=0.10.1" }
 
 # The Dolos commit carrying `active_anchors` (txpipe/dolos PR #1792), over the
 # diff chain and `v2-beta.1` store contract; see docs/publisher.md.
@@ -51,7 +51,7 @@ required-features = ["testing"]
 [dev-dependencies]
 stelae-cardano = { path = ".", features = ["testing"] }
 # The re-encode test exports the same epoch from immutable files.
-stelae-blocks = { path = "../stelae-blocks", version = "=0.10.0", features = ["hardano"] }
+stelae-blocks = { path = "../stelae-blocks", version = "=0.10.1", features = ["hardano"] }
 dolos-testing = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
 dolos-fjall = { git = "https://github.com/txpipe/dolos", rev = "5d3f8974abd9ca9d454e3855ed287ab431434675" }
 # The tests build fjall errors directly, so this must be the fork revision
