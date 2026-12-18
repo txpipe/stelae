@@ -111,6 +111,7 @@ pub struct Options {
     pub recovered_dir: Option<PathBuf>,
     pub work_dir: PathBuf,
     pub network_magic: u32,
+    pub through: Option<u64>,
     pub fetcher: Fetcher,
     pub cancel: CancellationToken,
 }
@@ -405,74 +406,126 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
     let repo_name = repo.name();
     let cap_dir = captured_dir(&options.work_dir);
     let captured_list = list_captured_sets(&cap_dir)?;
-    let Some(&(guard_seq, ref guard_path)) = captured_list.first() else {
-        return Err(Error::NoCapturedSet { dir: cap_dir });
-    };
-    if let Some(recorded) = read_repository_marker(&repository_marker_path(&options.work_dir))? {
-        if recorded != repo_name {
-            return Err(Error::RepositoryMismatch {
-                dir: cap_dir,
-                recorded,
-                target: repo_name,
-            });
-        }
-    }
-    let captured_e = read_checked_set(guard_path, guard_seq, options.network_magic, &repo_name)?;
 
-    if !fs::metadata(&options.sets_dir)
-        .map_err(|e| Error::io(&options.sets_dir, e))?
-        .is_dir()
-    {
-        return Err(Error::io(
-            &options.sets_dir,
-            io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
-        ));
-    }
-    let mut given = BTreeMap::new();
-    for (file_seq, path) in list_captured_sets(&options.sets_dir)? {
-        if file_seq <= guard_seq {
-            given.insert(
-                file_seq,
-                read_checked_set(&path, file_seq, options.network_magic, &repo_name)?,
-            );
+    let check_marker = || -> Result<(), Error> {
+        if let Some(recorded) = read_repository_marker(&repository_marker_path(&options.work_dir))?
+        {
+            if recorded != repo_name {
+                return Err(Error::RepositoryMismatch {
+                    dir: cap_dir.clone(),
+                    recorded,
+                    target: repo_name.clone(),
+                });
+            }
         }
-    }
-    let given_e = given
-        .get(&guard_seq)
-        .ok_or_else(|| Error::MissingGuardSet {
-            dir: options.sets_dir.clone(),
-            sequence: guard_seq,
-        })?;
-    if let Some(difference) = first_set_difference(&captured_e, given_e) {
-        return Err(Error::GuardSetMismatch {
-            sequence: guard_seq,
-            difference,
-        });
-    }
-    let Some(first) = given
-        .range(..guard_seq)
-        .find(|(_, s)| !s.is_empty())
-        .map(|(&seq, _)| seq)
-    else {
-        return Err(Error::NoBackfillSets {
-            sequence: guard_seq,
-        });
+        Ok(())
     };
-    for seq in first..=guard_seq {
-        if !given.contains_key(&seq) {
-            return Err(Error::SetGap {
-                dir: options.sets_dir.clone(),
-                missing: seq,
-                first,
-                end: guard_seq,
-            });
-        }
-    }
 
-    let publish_sets: Vec<CapturedSet> = (first..guard_seq)
+    let read_sets_through = |bound: u64| -> Result<BTreeMap<u64, CapturedSet>, Error> {
+        if !fs::metadata(&options.sets_dir)
+            .map_err(|e| Error::io(&options.sets_dir, e))?
+            .is_dir()
+        {
+            return Err(Error::io(
+                &options.sets_dir,
+                io::Error::new(io::ErrorKind::NotADirectory, "not a directory"),
+            ));
+        }
+        let mut given = BTreeMap::new();
+        for (file_seq, path) in list_captured_sets(&options.sets_dir)? {
+            if file_seq <= bound {
+                given.insert(
+                    file_seq,
+                    read_checked_set(&path, file_seq, options.network_magic, &repo_name)?,
+                );
+            }
+        }
+        Ok(given)
+    };
+
+    let (mut given, first, last_seq) = match options.through {
+        Some(through_seq) => {
+            if let Some(&(first_captured, _)) = captured_list.first() {
+                return Err(Error::CapturedSetPresent {
+                    dir: cap_dir,
+                    sequence: first_captured,
+                });
+            }
+            check_marker()?;
+            let given = read_sets_through(through_seq)?;
+            if !given.contains_key(&through_seq) {
+                return Err(Error::MissingThroughSet {
+                    dir: options.sets_dir.clone(),
+                    sequence: through_seq,
+                });
+            }
+            let Some(first) = given
+                .range(..=through_seq)
+                .find(|(_, s)| !s.is_empty())
+                .map(|(&seq, _)| seq)
+            else {
+                return Err(Error::NoBackfillSets {
+                    sequence: through_seq,
+                });
+            };
+            for seq in first..=through_seq {
+                if !given.contains_key(&seq) {
+                    return Err(Error::SetGap {
+                        dir: options.sets_dir.clone(),
+                        missing: seq,
+                        first,
+                        end: through_seq,
+                    });
+                }
+            }
+            (given, first, through_seq)
+        }
+        None => {
+            let Some(&(guard_seq, ref guard_path)) = captured_list.first() else {
+                return Err(Error::NoCapturedSet { dir: cap_dir });
+            };
+            check_marker()?;
+            let captured_e =
+                read_checked_set(guard_path, guard_seq, options.network_magic, &repo_name)?;
+            let given = read_sets_through(guard_seq)?;
+            let given_e = given
+                .get(&guard_seq)
+                .ok_or_else(|| Error::MissingGuardSet {
+                    dir: options.sets_dir.clone(),
+                    sequence: guard_seq,
+                })?;
+            if let Some(difference) = first_set_difference(&captured_e, given_e) {
+                return Err(Error::GuardSetMismatch {
+                    sequence: guard_seq,
+                    difference,
+                });
+            }
+            let Some(first) = given
+                .range(..guard_seq)
+                .find(|(_, s)| !s.is_empty())
+                .map(|(&seq, _)| seq)
+            else {
+                return Err(Error::NoBackfillSets {
+                    sequence: guard_seq,
+                });
+            };
+            for seq in first..=guard_seq {
+                if !given.contains_key(&seq) {
+                    return Err(Error::SetGap {
+                        dir: options.sets_dir.clone(),
+                        missing: seq,
+                        first,
+                        end: guard_seq,
+                    });
+                }
+            }
+            (given, first, guard_seq - 1)
+        }
+    };
+
+    let publish_sets: Vec<CapturedSet> = (first..=last_seq)
         .map(|s| given.remove(&s).unwrap())
         .collect();
-    let last_seq = guard_seq - 1;
     let all_expected: BTreeSet<[u8; 32]> = publish_sets
         .iter()
         .flat_map(|s| Kind::ALL.into_iter().flat_map(|k| s.of(k).keys().copied()))
@@ -512,7 +565,7 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
     if let Some(&bad) = journal
         .published_sequences
         .iter()
-        .find(|&&s| s < first || s >= guard_seq)
+        .find(|&&s| s < first || s > last_seq)
     {
         return Err(Error::BackfillJournal {
             path: jpath,
@@ -532,8 +585,18 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
         }
     }
 
-    let resume_start = last_journaled.map_or(first, |s| s + 1);
-    let gather_start = resume_start.max(held_latest.map_or(first, |l| l + 1));
+    let resume_start = match last_journaled {
+        None => Some(first),
+        Some(s) => s.checked_add(1).filter(|&next| next <= last_seq),
+    };
+    let held_next = match held_latest {
+        None => Some(first),
+        Some(l) => l.checked_add(1).filter(|&next| next <= last_seq),
+    };
+    let gather_start = match (resume_start, held_next) {
+        (Some(r), Some(h)) => Some(r.max(h)),
+        _ => None,
+    };
     if journal.truncated_bytes > 0 {
         warn!(
             path = %jpath.display(),
@@ -547,7 +610,7 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
     let journal_writer = Arc::new(Mutex::new(JournalWriter::open(&jpath)?));
 
     let mut fetch_report = FetchReport::default();
-    if gather_start < guard_seq {
+    if let Some(gather_start) = gather_start {
         let mut by_target: BTreeMap<(Kind, [u8; 32]), BTreeSet<String>> = BTreeMap::new();
         for set in publish_sets.iter().filter(|s| s.sequence >= gather_start) {
             for kind in Kind::ALL {
@@ -616,46 +679,51 @@ pub fn run(repo: &AnchorsRepo, options: Options) -> Result<BackfillReport, Error
         }
     }
 
-    let (mut sequences_written, mut sequences_resumed) = (0u64, resume_start.saturating_sub(first));
+    let (mut sequences_written, mut sequences_resumed) = (
+        0u64,
+        resume_start.map_or(publish_sets.len() as u64, |r| r.saturating_sub(first)),
+    );
     let mut last_kinds = None;
-    for set in publish_sets.iter().filter(|s| s.sequence >= resume_start) {
-        if options.cancel.is_cancelled() {
-            return Err(Error::FetchCancelled);
-        }
-        let seq_report = publish_one(repo, set, &mut latest_state, &mut |s, carried| {
-            let mut extra = Bodies::default();
-            for kind in Kind::ALL {
-                for hash in s.of(kind).keys().filter(|h| carried.get(kind, h).is_none()) {
-                    if let Some(body) = recovered_bodies.get(hash).or_else(|| {
-                        fetched_bodies
-                            .get(hash)
-                            .filter(|b| b.len() <= fetch::max_bytes(kind))
-                    }) {
-                        extra.insert(kind, *hash, body.clone());
+    if let Some(start) = resume_start {
+        for set in publish_sets.iter().filter(|s| s.sequence >= start) {
+            if options.cancel.is_cancelled() {
+                return Err(Error::FetchCancelled);
+            }
+            let seq_report = publish_one(repo, set, &mut latest_state, &mut |s, carried| {
+                let mut extra = Bodies::default();
+                for kind in Kind::ALL {
+                    for hash in s.of(kind).keys().filter(|h| carried.get(kind, h).is_none()) {
+                        if let Some(body) = recovered_bodies.get(hash).or_else(|| {
+                            fetched_bodies
+                                .get(hash)
+                                .filter(|b| b.len() <= fetch::max_bytes(kind))
+                        }) {
+                            extra.insert(kind, *hash, body.clone());
+                        }
                     }
                 }
-            }
-            Ok((extra, FetchReport::default()))
-        })?;
-        journal_writer
-            .lock()
-            .expect("journal lock")
-            .append(&JournalLine::Sequence {
-                sequence: set.sequence,
+                Ok((extra, FetchReport::default()))
             })?;
-        seq_report.log(&repo_name);
-        match seq_report.action {
-            Action::Published
-            | Action::FinishedTip
-            | Action::AcceptedHeld { latest_moved: true } => {
-                sequences_written += 1;
+            journal_writer
+                .lock()
+                .expect("journal lock")
+                .append(&JournalLine::Sequence {
+                    sequence: set.sequence,
+                })?;
+            seq_report.log(&repo_name);
+            match seq_report.action {
+                Action::Published
+                | Action::FinishedTip
+                | Action::AcceptedHeld { latest_moved: true } => {
+                    sequences_written += 1;
+                }
+                Action::AcceptedHeld {
+                    latest_moved: false,
+                } => sequences_resumed += 1,
             }
-            Action::AcceptedHeld {
-                latest_moved: false,
-            } => sequences_resumed += 1,
-        }
-        if set.sequence == last_seq {
-            last_kinds = Some([seq_report.pools, seq_report.dreps, seq_report.proposals]);
+            if set.sequence == last_seq {
+                last_kinds = Some([seq_report.pools, seq_report.dreps, seq_report.proposals]);
+            }
         }
     }
 

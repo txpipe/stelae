@@ -1604,3 +1604,120 @@ fn anchors_backfill_cli_opens_no_dolos_store_and_live_publish_follows_it() {
         })
     );
 }
+
+#[test]
+fn anchors_backfill_cli_through_publishes_inclusive_range_without_captured_sets() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use stelae::{dir::SnapshotDir, SnapshotReader as _};
+    use stelae_anchors::{bodies_of, body_hash, validate, AnchorsProfile, Kind};
+    use stelae_cardano::anchors::{write_captured_set, CapturedSet};
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("no-dolos-store");
+    let root = dir.path().join("root");
+    let sets_dir = dir.path().join("sets");
+    let rec_dir = dir.path().join("recovered");
+    std::fs::create_dir_all(&sets_dir).unwrap();
+    std::fs::create_dir_all(&rec_dir).unwrap();
+
+    let cfg = dir.path().join("dolos.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "compatibility = \"v2-beta.1\"\n[chain]\nprotocol = \"cardano\"\nnetwork = \"preview\"\n\
+             [storage]\npath = {:?}\n",
+            storage.display().to_string(),
+        ),
+    )
+    .unwrap();
+
+    let hex32 = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let body_1 = br#"{"name":"through-cli-pool-1"}"#.to_vec();
+    let body_2 = br#"{"name":"through-cli-pool-2"}"#.to_vec();
+    let h1 = body_hash(&body_1);
+    let h2 = body_hash(&body_2);
+    std::fs::write(rec_dir.join(hex32(h1)), &body_1).unwrap();
+    std::fs::write(rec_dir.join(hex32(h2)), &body_2).unwrap();
+
+    let set_1 = CapturedSet {
+        network_magic: 2,
+        sequence: 1,
+        pools: BTreeMap::from([(h1, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let set_2 = CapturedSet {
+        network_magic: 2,
+        sequence: 2,
+        pools: BTreeMap::from([(h1, BTreeSet::new()), (h2, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    let set_3 = CapturedSet {
+        network_magic: 2,
+        sequence: 3,
+        pools: BTreeMap::from([(h2, BTreeSet::new())]),
+        dreps: BTreeMap::new(),
+        proposals: BTreeMap::new(),
+    };
+    write_captured_set(&sets_dir.join("1.json"), &set_1).unwrap();
+    write_captured_set(&sets_dir.join("2.json"), &set_2).unwrap();
+    write_captured_set(&sets_dir.join("3.json"), &set_3).unwrap();
+
+    let bf = Command::new(env!("CARGO_BIN_EXE_stelae-publisher"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["anchors", "backfill", "--sets"])
+        .arg(&sets_dir)
+        .arg("--recovered")
+        .arg(&rec_dir)
+        .arg("--output-dir")
+        .arg(&root)
+        .args(["--through", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&bf), 0, "{}", stderr_words(&bf));
+
+    let bf_stdout = String::from_utf8_lossy(&bf.stdout);
+    assert!(
+        bf_stdout.contains("anchors backfill: epoch-1 to epoch-2, 2 sequences written, 0 resumed"),
+        "{bf_stdout}"
+    );
+    assert!(
+        bf_stdout.contains("last sequence (epoch-2): pools 2/2, dreps 0/0, proposals 0/0"),
+        "{bf_stdout}"
+    );
+
+    let anchors = SnapshotDir::open(root.join("anchors")).unwrap();
+    assert!(anchors.pull_sequence(&AnchorsProfile, 3).is_err());
+
+    let snap_1 = anchors.pull_sequence(&AnchorsProfile, 1).unwrap();
+    let snap_2 = anchors.pull_sequence(&AnchorsProfile, 2).unwrap();
+    assert!(validate(&snap_1, &set_1.expected()).unwrap().is_valid());
+    assert!(validate(&snap_2, &set_2.expected()).unwrap().is_valid());
+
+    let bodies_2 = bodies_of(&snap_2).unwrap();
+    assert_eq!(bodies_2.get(Kind::Pool, &h1), Some(body_1.as_slice()));
+    assert_eq!(bodies_2.get(Kind::Pool, &h2), Some(body_2.as_slice()));
+
+    let ins_1 = snap_1.read_inscription().unwrap();
+    let ins_2 = snap_2.read_inscription().unwrap();
+    assert_eq!(ins_1.previous, None);
+    assert_eq!(
+        ins_2.previous,
+        Some(stelae::inscription::Link {
+            sequence: 1,
+            inscription_digest: ins_1.digest().unwrap(),
+        })
+    );
+    assert_eq!(
+        anchors
+            .pull_latest(&AnchorsProfile)
+            .unwrap()
+            .read_inscription()
+            .unwrap()
+            .sequence,
+        2
+    );
+}

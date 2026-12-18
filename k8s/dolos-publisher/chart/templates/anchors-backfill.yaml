@@ -25,6 +25,7 @@ schedule so no publisher Job or CronJob run can start beside it.
 {{- if not (kindIs "invalid" $ab.secretName) }}{{ $secretName = $ab.secretName }}{{ end -}}
 {{- end -}}
 {{- $initImage := $ab.initImage | default dict -}}
+{{- $hasThrough := and (hasKey $ab "through") (not (kindIs "invalid" $ab.through)) (ne (toString $ab.through) "") -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -110,6 +111,10 @@ spec:
             - /data/anchors-backfill/sets
             - --recovered
             - /data/anchors-backfill/recovered
+            {{- if $hasThrough }}
+            - --through
+            - {{ $ab.through | int64 | quote }}
+            {{- end }}
             - --repo
             - {{ required "repo is required" .Values.repo | quote }}
             {{- if .Values.insecure }}

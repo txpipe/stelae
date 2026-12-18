@@ -232,8 +232,8 @@ helm template publisher "$CHART" --values "$VALUES" \
 doc Job "$OUT/direct.yaml" | grep -F -- '--direct-s3-config'
 doc Job "$OUT/direct.yaml" | grep -F 'secretName: "publisher-direct-s3"'
 doc Job "$OUT/direct.yaml" | grep -F 'key: direct-s3.json'
-if grep -Fq -- '--direct-s3-config' "$OUT/default.yaml"; then
-    echo 'default publisher unexpectedly enables direct S3' >&2
+if grep -Eq -- '--direct-s3-config|--through' "$OUT/default.yaml"; then
+    echo 'default publisher unexpectedly enables direct S3 or --through' >&2
     exit 1
 fi
 
@@ -662,6 +662,30 @@ doc Job "$OUT/ab.yaml" | under volumes | item data | grep -Fx '          persist
 doc Job "$OUT/ab.yaml" | under volumes | item preview-config | grep -Fx '          configMap:'
 doc Job "$OUT/ab.yaml" | under volumes | item preview-config | grep -Fx '            name: publisher-config'
 
+# anchors.backfill.through: omitted/null renders no --through; integer or
+# numeric string renders --through "<SEQ>" (including 0 and large digits).
+anchors_backfill --show-only templates/anchors-backfill.yaml \
+    --set anchors.backfill.through=null >"$OUT/ab-through-null.yaml"
+cmp "$OUT/ab.yaml" "$OUT/ab-through-null.yaml"
+
+anchors_backfill --show-only templates/anchors-backfill.yaml \
+    --set anchors.backfill.through=674 >"$OUT/ab-through.yaml"
+under containers <"$OUT/ab-through.yaml" | under args |
+    grep -A1 -Fx -- '            - --through' | grep -Fx '            - "674"'
+anchors_backfill --show-only templates/anchors-backfill.yaml \
+    --set-string anchors.backfill.through=674 >"$OUT/ab-through-str.yaml"
+cmp "$OUT/ab-through.yaml" "$OUT/ab-through-str.yaml"
+
+anchors_backfill --show-only templates/anchors-backfill.yaml \
+    --set anchors.backfill.through=0 >"$OUT/ab-through-zero.yaml"
+under containers <"$OUT/ab-through-zero.yaml" | under args |
+    grep -A1 -Fx -- '            - --through' | grep -Fx '            - "0"'
+
+printf '%s\n' 'anchors:' '  backfill:' '    through: 1000000' >"$OUT/ab-through-large.yaml"
+anchors_backfill --show-only templates/anchors-backfill.yaml \
+    --values "$OUT/ab-through-large.yaml" | under containers | under args |
+    grep -A1 -Fx -- '            - --through' | grep -Fx '            - "1000000"'
+
 # oci:// prefix on artifact is accepted and stripped for oras pull; direct S3
 # and per-artifact TLS/anonymous overrides work as documented.
 anchors_backfill --show-only templates/anchors-backfill.yaml \
@@ -743,6 +767,13 @@ for bad_yaml in \
     'anchors: { backfill: { enabled: true, run: 1 } }' \
     "anchors: { backfill: { enabled: true, artifact: \"$ARTIFACT\" } }" \
     "anchors: { backfill: { enabled: true, run: 0, artifact: \"$ARTIFACT\" } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: -1 } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: \"-1\" } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: \"abc\" } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: \"\" } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: true } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: 674.5 } }" \
+    "anchors: { backfill: { enabled: true, run: 1, artifact: \"$ARTIFACT\", through: \"01\" } }" \
     'anchors: { export: "/tmp/export" }' \
     'anchors: { fetch: { unknown: 1 } }' \
     'anchors: { backfill: { unknown: 1 } }'; do
